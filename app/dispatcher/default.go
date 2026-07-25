@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -22,9 +23,246 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
+	"golang.org/x/time/rate"
 )
 
 var errSniffingTimeout = errors.New("timeout on sniffing")
+
+var (
+	deviceLimitMu     sync.Mutex
+	deviceLimitUsers  sync.Map // email -> *sync.Map(ip -> *atomic.Int32)
+	sessionLimitUsers sync.Map // email -> *atomic.Int32
+	speedLimiters     sync.Map // email/direction -> *userSpeedLimiter
+)
+
+func beginSession(email string, limit uint32) (func(), bool) {
+	if limit == 0 || email == "" {
+		return func() {}, true
+	}
+
+	deviceLimitMu.Lock()
+	raw, _ := sessionLimitUsers.LoadOrStore(email, &atomic.Int32{})
+	counter := raw.(*atomic.Int32)
+	if counter.Load() >= int32(limit) {
+		deviceLimitMu.Unlock()
+		return nil, false
+	}
+	counter.Add(1)
+	deviceLimitMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			deviceLimitMu.Lock()
+			if counter.Add(-1) <= 0 {
+				sessionLimitUsers.Delete(email)
+			}
+			deviceLimitMu.Unlock()
+		})
+	}, true
+}
+
+type sessionLimitWriter struct {
+	buf.Writer
+	release func()
+}
+
+func (w *sessionLimitWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	err := w.Writer.WriteMultiBuffer(mb)
+	if err != nil {
+		w.release()
+	}
+	return err
+}
+
+func (w *sessionLimitWriter) Close() error {
+	w.release()
+	return common.Close(w.Writer)
+}
+
+func wrapSessionLimitLink(link *transport.Link, release func()) {
+	link.Writer = &sessionLimitWriter{Writer: link.Writer, release: release}
+}
+
+func beginSessionFromContext(ctx context.Context) (func(), bool) {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return func() {}, true
+	}
+	return beginSession(inbound.User.Email, inbound.User.SessionLimit)
+}
+
+type userSpeedLimiter struct {
+	limit   uint64
+	limiter *rate.Limiter
+}
+
+func allowDevice(ctx context.Context, email string, limit uint32, ip string) bool {
+	if limit == 0 || email == "" || ip == "" {
+		return true
+	}
+
+	deviceLimitMu.Lock()
+	defer deviceLimitMu.Unlock()
+
+	rawIPs, _ := deviceLimitUsers.LoadOrStore(email, &sync.Map{})
+	ips := rawIPs.(*sync.Map)
+	rawCount, loaded := ips.LoadOrStore(ip, &atomic.Int32{})
+	if !loaded {
+		var devices uint32
+		ips.Range(func(_, _ any) bool {
+			devices++
+			return devices <= limit
+		})
+		if devices > limit {
+			ips.Delete(ip)
+			return false
+		}
+	}
+
+	count := rawCount.(*atomic.Int32)
+	count.Add(1)
+	context.AfterFunc(ctx, func() {
+		deviceLimitMu.Lock()
+		defer deviceLimitMu.Unlock()
+		if count.Add(-1) <= 0 {
+			ips.Delete(ip)
+			empty := true
+			ips.Range(func(_, _ any) bool {
+				empty = false
+				return false
+			})
+			if empty {
+				deviceLimitUsers.Delete(email)
+			}
+		}
+	})
+	return true
+}
+
+func closeLink(link *transport.Link) {
+	if link == nil {
+		return
+	}
+	common.Interrupt(link.Reader)
+	common.Interrupt(link.Writer)
+	_ = common.Close(link.Reader)
+	_ = common.Close(link.Writer)
+}
+
+type speedLimitWriter struct {
+	ctx     context.Context
+	writer  buf.Writer
+	limiter *rate.Limiter
+}
+
+func speedLimitKey(email, direction string) string {
+	return email + "\x00" + direction
+}
+
+func getSpeedLimiter(email, direction string, bytesPerSecond uint64) *rate.Limiter {
+	if bytesPerSecond == 0 || email == "" {
+		return nil
+	}
+	key := speedLimitKey(email, direction)
+	if raw, ok := speedLimiters.Load(key); ok {
+		current := raw.(*userSpeedLimiter)
+		if current.limit == bytesPerSecond {
+			return current.limiter
+		}
+	}
+	burst := int(bytesPerSecond)
+	if burst < buf.Size {
+		burst = buf.Size
+	}
+	created := &userSpeedLimiter{
+		limit:   bytesPerSecond,
+		limiter: rate.NewLimiter(rate.Limit(bytesPerSecond), burst),
+	}
+	speedLimiters.Store(key, created)
+	return created.limiter
+}
+
+func newSpeedLimitWriter(ctx context.Context, writer buf.Writer, email, direction string, bytesPerSecond uint64) buf.Writer {
+	limiter := getSpeedLimiter(email, direction, bytesPerSecond)
+	if limiter == nil {
+		return writer
+	}
+	return &speedLimitWriter{
+		ctx:     ctx,
+		writer:  writer,
+		limiter: limiter,
+	}
+}
+
+func waitSpeedLimit(ctx context.Context, limiter *rate.Limiter, bytes int) error {
+	remaining := bytes
+	burst := limiter.Burst()
+	for remaining > 0 {
+		n := remaining
+		if n > burst {
+			n = burst
+		}
+		if err := limiter.WaitN(ctx, n); err != nil {
+			return err
+		}
+		remaining -= n
+	}
+	return nil
+}
+
+func (w *speedLimitWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if err := waitSpeedLimit(w.ctx, w.limiter, int(mb.Len())); err != nil {
+		return err
+	}
+	return w.writer.WriteMultiBuffer(mb)
+}
+
+func (w *speedLimitWriter) Close() error {
+	return common.Close(w.writer)
+}
+
+func (w *speedLimitWriter) Interrupt() {
+	common.Interrupt(w.writer)
+}
+
+type speedLimitReader struct {
+	ctx     context.Context
+	reader  buf.Reader
+	limiter *rate.Limiter
+}
+
+func newSpeedLimitReader(ctx context.Context, reader buf.Reader, email, direction string, bytesPerSecond uint64) buf.Reader {
+	limiter := getSpeedLimiter(email, direction, bytesPerSecond)
+	if limiter == nil {
+		return reader
+	}
+	return &speedLimitReader{
+		ctx:     ctx,
+		reader:  reader,
+		limiter: limiter,
+	}
+}
+
+func (r *speedLimitReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.reader.ReadMultiBuffer()
+	if err != nil || mb.IsEmpty() {
+		return mb, err
+	}
+	if waitErr := waitSpeedLimit(r.ctx, r.limiter, int(mb.Len())); waitErr != nil {
+		mb = buf.ReleaseMulti(mb)
+		return nil, waitErr
+	}
+	return mb, nil
+}
+
+func (r *speedLimitReader) Close() error {
+	return common.Close(r.reader)
+}
+
+func (r *speedLimitReader) Interrupt() {
+	common.Interrupt(r.reader)
+}
 
 type cachedReader struct {
 	sync.Mutex
@@ -159,6 +397,20 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 	}
 
 	if user != nil && len(user.Email) > 0 {
+		if sessionInbound != nil && !allowDevice(ctx, user.Email, user.DeviceLimit, sessionInbound.Source.Address.String()) {
+			closeLink(inboundLink)
+			closeLink(outboundLink)
+			return inboundLink, outboundLink
+		}
+		releaseSession, ok := beginSession(user.Email, user.SessionLimit)
+		if !ok {
+			closeLink(inboundLink)
+			closeLink(outboundLink)
+			return inboundLink, outboundLink
+		}
+		wrapSessionLimitLink(inboundLink, releaseSession)
+		wrapSessionLimitLink(outboundLink, releaseSession)
+
 		p := d.policy.ForLevel(user.Level)
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
@@ -182,6 +434,17 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		if p.Stats.UserOnline {
 			trackOnlineIP(ctx, d.stats, user.Email, sessionInbound.Source.Address.String())
 		}
+		upLimit := user.UpSpeedLimit
+		downLimit := user.DownSpeedLimit
+		if downLimit == 0 {
+			downLimit = user.SpeedLimit
+		}
+		if upLimit > 0 {
+			inboundLink.Writer = newSpeedLimitWriter(ctx, inboundLink.Writer, user.Email, "up", upLimit)
+		}
+		if downLimit > 0 {
+			outboundLink.Writer = newSpeedLimitWriter(ctx, outboundLink.Writer, user.Email, "down", downLimit)
+		}
 	}
 
 	return inboundLink, outboundLink
@@ -197,6 +460,10 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
 
 	if user != nil && len(user.Email) > 0 {
+		if sessionInbound != nil && !allowDevice(ctx, user.Email, user.DeviceLimit, sessionInbound.Source.Address.String()) {
+			closeLink(link)
+			return link
+		}
 		p := policyManager.ForLevel(user.Level)
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
@@ -215,6 +482,17 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		}
 		if p.Stats.UserOnline {
 			trackOnlineIP(ctx, statsManager, user.Email, sessionInbound.Source.Address.String())
+		}
+		upLimit := user.UpSpeedLimit
+		downLimit := user.DownSpeedLimit
+		if downLimit == 0 {
+			downLimit = user.SpeedLimit
+		}
+		if upLimit > 0 {
+			link.Reader = newSpeedLimitReader(ctx, link.Reader, user.Email, "up", upLimit)
+		}
+		if downLimit > 0 {
+			link.Writer = newSpeedLimitWriter(ctx, link.Writer, user.Email, "down", downLimit)
 		}
 	}
 
@@ -339,6 +617,12 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		ctx = session.ContextWithContent(ctx, content)
 	}
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
+	releaseSession, ok := beginSessionFromContext(ctx)
+	if !ok {
+		closeLink(outbound)
+		return errors.New("session limit exceeded")
+	}
+	wrapSessionLimitLink(outbound, releaseSession)
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
 		d.routedDispatch(ctx, outbound, destination)
