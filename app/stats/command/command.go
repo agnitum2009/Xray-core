@@ -163,6 +163,23 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
 
 func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest) (*QueryStatsResponse, error) {
 	response := &QueryStatsResponse{}
+	if request.Pattern == feature_stats.SessionStatsPattern {
+		provider, ok := s.stats.(feature_stats.SessionProvider)
+		if !ok {
+			return response, nil
+		}
+		const prefix = feature_stats.SessionStatsPattern
+		users := provider.Sessions().Snapshot(request.Reset_)
+		response.Stat = make([]*Stat, 0, 1+len(users)*2)
+		response.Stat = append(response.Stat, &Stat{Name: prefix + "version", Value: 1})
+		for email, counts := range users {
+			response.Stat = append(response.Stat,
+				&Stat{Name: prefix + "active>>>" + email, Value: int64(counts.Active)},
+				&Stat{Name: prefix + "peak>>>" + email, Value: int64(counts.Peak)},
+			)
+		}
+		return response, nil
+	}
 
 	s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
 		if strings.Contains(name, request.Pattern) {

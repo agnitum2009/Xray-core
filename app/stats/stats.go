@@ -14,6 +14,7 @@ type Manager struct {
 	access     sync.RWMutex
 	counters   map[string]*Counter
 	onlineMaps map[string]*OnlineMap
+	sessions   stats.SessionTracker
 	channels   map[string]*Channel
 	running    bool
 }
@@ -27,6 +28,10 @@ func NewManager(ctx context.Context, config *Config) (*Manager, error) {
 	}
 
 	return m, nil
+}
+
+func (m *Manager) Sessions() *stats.SessionTracker {
+	return &m.sessions
 }
 
 // Type implements common.HasType.

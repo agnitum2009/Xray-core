@@ -29,38 +29,10 @@ import (
 var errSniffingTimeout = errors.New("timeout on sniffing")
 
 var (
-	deviceLimitMu     sync.Mutex
-	deviceLimitUsers  sync.Map // email -> *sync.Map(ip -> *atomic.Int32)
-	sessionLimitUsers sync.Map // email -> *atomic.Int32
-	speedLimiters     sync.Map // email/direction -> *userSpeedLimiter
+	deviceLimitMu    sync.Mutex
+	deviceLimitUsers sync.Map // email -> *sync.Map(ip -> *atomic.Int32)
+	speedLimiters    sync.Map // email/direction -> *userSpeedLimiter
 )
-
-func beginSession(email string, limit uint32) (func(), bool) {
-	if limit == 0 || email == "" {
-		return func() {}, true
-	}
-
-	deviceLimitMu.Lock()
-	raw, _ := sessionLimitUsers.LoadOrStore(email, &atomic.Int32{})
-	counter := raw.(*atomic.Int32)
-	if counter.Load() >= int32(limit) {
-		deviceLimitMu.Unlock()
-		return nil, false
-	}
-	counter.Add(1)
-	deviceLimitMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			deviceLimitMu.Lock()
-			if counter.Add(-1) <= 0 {
-				sessionLimitUsers.Delete(email)
-			}
-			deviceLimitMu.Unlock()
-		})
-	}, true
-}
 
 type sessionLimitWriter struct {
 	buf.Writer
@@ -84,12 +56,12 @@ func wrapSessionLimitLink(link *transport.Link, release func()) {
 	link.Writer = &sessionLimitWriter{Writer: link.Writer, release: release}
 }
 
-func beginSessionFromContext(ctx context.Context) (func(), bool) {
+func (d *DefaultDispatcher) beginSessionFromContext(ctx context.Context) (func(), bool) {
 	inbound := session.InboundFromContext(ctx)
 	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
 		return func() {}, true
 	}
-	return beginSession(inbound.User.Email, inbound.User.SessionLimit)
+	return d.sessions.Begin(inbound.User.Email, inbound.User.SessionLimit)
 }
 
 type userSpeedLimiter struct {
@@ -108,13 +80,16 @@ func allowDevice(ctx context.Context, email string, limit uint32, ip string) boo
 	rawIPs, _ := deviceLimitUsers.LoadOrStore(email, &sync.Map{})
 	ips := rawIPs.(*sync.Map)
 	rawCount, loaded := ips.LoadOrStore(ip, &atomic.Int32{})
+
 	if !loaded {
 		var devices uint32
 		ips.Range(func(_, _ any) bool {
 			devices++
 			return devices <= limit
 		})
+
 		if devices > limit {
+
 			ips.Delete(ip)
 			return false
 		}
@@ -331,11 +306,12 @@ func (r *cachedReader) Interrupt() {
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
-	ohm    outbound.Manager
-	router routing.Router
-	policy policy.Manager
-	stats  stats.Manager
-	fdns   dns.FakeDNSEngine
+	ohm      outbound.Manager
+	router   routing.Router
+	policy   policy.Manager
+	stats    stats.Manager
+	sessions *stats.SessionTracker
+	fdns     dns.FakeDNSEngine
 }
 
 func init() {
@@ -359,6 +335,11 @@ func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router rou
 	d.router = router
 	d.policy = pm
 	d.stats = sm
+	if provider, ok := sm.(stats.SessionProvider); ok {
+		d.sessions = provider.Sessions()
+	} else {
+		d.sessions = new(stats.SessionTracker)
+	}
 	return nil
 }
 
@@ -375,7 +356,7 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link) {
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, bool) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
@@ -400,13 +381,13 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		if sessionInbound != nil && !allowDevice(ctx, user.Email, user.DeviceLimit, sessionInbound.Source.Address.String()) {
 			closeLink(inboundLink)
 			closeLink(outboundLink)
-			return inboundLink, outboundLink
+			return inboundLink, outboundLink, true
 		}
-		releaseSession, ok := beginSession(user.Email, user.SessionLimit)
+		releaseSession, ok := d.sessions.Begin(user.Email, user.SessionLimit)
 		if !ok {
 			closeLink(inboundLink)
 			closeLink(outboundLink)
-			return inboundLink, outboundLink
+			return inboundLink, outboundLink, true
 		}
 		wrapSessionLimitLink(inboundLink, releaseSession)
 		wrapSessionLimitLink(outboundLink, releaseSession)
@@ -447,7 +428,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		}
 	}
 
-	return inboundLink, outboundLink
+	return inboundLink, outboundLink, false
 }
 
 func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) *transport.Link {
@@ -561,7 +542,10 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	}
 
 	sniffingRequest := content.SniffingRequest
-	inbound, outbound := d.getLink(ctx)
+	inbound, outbound, rejected := d.getLink(ctx)
+	if rejected {
+		return inbound, errors.New("device or session limit exceeded").AtInfo()
+	}
 	if !sniffingRequest.Enabled {
 		go d.routedDispatch(ctx, outbound, destination)
 	} else {
@@ -617,7 +601,13 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		ctx = session.ContextWithContent(ctx, content)
 	}
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
-	releaseSession, ok := beginSessionFromContext(ctx)
+	if sessionInbound := session.InboundFromContext(ctx); sessionInbound != nil && sessionInbound.User != nil {
+		if !allowDevice(ctx, sessionInbound.User.Email, sessionInbound.User.DeviceLimit, sessionInbound.Source.Address.String()) {
+			closeLink(outbound)
+			return errors.New("device limit exceeded").AtInfo()
+		}
+	}
+	releaseSession, ok := d.beginSessionFromContext(ctx)
 	if !ok {
 		closeLink(outbound)
 		return errors.New("session limit exceeded")

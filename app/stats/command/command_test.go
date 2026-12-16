@@ -60,6 +60,48 @@ func TestGetStats(t *testing.T) {
 	}
 }
 
+func TestSessionWindowPreservesShortPeaksAndLiveLimits(t *testing.T) {
+	m, err := stats.NewManager(context.Background(), &stats.Config{})
+	common.Must(err)
+	server := NewStatsServer(m)
+	sample := func() map[string]int64 {
+		t.Helper()
+		resp, err := server.QueryStats(context.Background(), &QueryStatsRequest{Pattern: "sessions>>>", Reset_: true})
+		common.Must(err)
+		values := make(map[string]int64)
+		for _, stat := range resp.Stat {
+			values[stat.Name] = stat.Value
+		}
+		return values
+	}
+
+	first, _ := m.Sessions().Begin("limited", 2)
+	second, _ := m.Sessions().Begin("limited", 2)
+	if _, ok := m.Sessions().Begin("limited", 2); ok {
+		t.Fatal("over-limit link admitted")
+	}
+	free, _ := m.Sessions().Begin("unlimited", 0)
+	free()
+	second()
+	second()
+	got := sample()
+	if got["sessions>>>version"] != 1 || got["sessions>>>active>>>limited"] != 1 ||
+		got["sessions>>>peak>>>limited"] != 2 || got["sessions>>>peak>>>unlimited"] != 1 {
+		t.Fatalf("unexpected session snapshot: %v", got)
+	}
+	if _, ok := m.Sessions().Begin("limited", 1); ok {
+		t.Fatal("sampling cleared a live admission slot")
+	}
+	first()
+	got = sample()
+	if got["sessions>>>active>>>limited"] != 0 || got["sessions>>>peak>>>limited"] != 1 {
+		t.Fatalf("final close lost the carried connection: %v", got)
+	}
+	if got := sample(); len(got) != 1 || got["sessions>>>version"] != 1 {
+		t.Fatalf("idle clients retained across windows: %v", got)
+	}
+}
+
 func TestQueryStats(t *testing.T) {
 	m, err := stats.NewManager(context.Background(), &stats.Config{})
 	common.Must(err)
