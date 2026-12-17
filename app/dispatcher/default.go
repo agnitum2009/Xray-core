@@ -35,29 +35,38 @@ var (
 	speedLimiters     sync.Map // email/direction -> *userSpeedLimiter
 )
 
-func beginSession(email string, limit uint32) (func(), bool) {
-	if limit == 0 || email == "" {
+func beginSession(sm stats.Manager, email string, limit uint32) (func(), bool) {
+	if email == "" {
 		return func() {}, true
 	}
 
-	deviceLimitMu.Lock()
-	raw, _ := sessionLimitUsers.LoadOrStore(email, &atomic.Int32{})
-	counter := raw.(*atomic.Int32)
-	if counter.Load() >= int32(limit) {
+	var limitCounter *atomic.Int32
+	if limit > 0 {
+		deviceLimitMu.Lock()
+		raw, _ := sessionLimitUsers.LoadOrStore(email, &atomic.Int32{})
+		counter := raw.(*atomic.Int32)
+		if counter.Load() >= int32(limit) {
+			deviceLimitMu.Unlock()
+			return nil, false
+		}
+		counter.Add(1)
 		deviceLimitMu.Unlock()
-		return nil, false
+		limitCounter = counter
 	}
-	counter.Add(1)
-	deviceLimitMu.Unlock()
+
+	trackSessionStart(sm, email)
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			deviceLimitMu.Lock()
-			if counter.Add(-1) <= 0 {
-				sessionLimitUsers.Delete(email)
+			if limitCounter != nil {
+				deviceLimitMu.Lock()
+				if limitCounter.Add(-1) <= 0 {
+					sessionLimitUsers.Delete(email)
+				}
+				deviceLimitMu.Unlock()
 			}
-			deviceLimitMu.Unlock()
+			trackSessionEnd(sm, email)
 		})
 	}, true
 }
@@ -84,12 +93,12 @@ func wrapSessionLimitLink(link *transport.Link, release func()) {
 	link.Writer = &sessionLimitWriter{Writer: link.Writer, release: release}
 }
 
-func beginSessionFromContext(ctx context.Context) (func(), bool) {
+func beginSessionFromContext(ctx context.Context, sm stats.Manager) (func(), bool) {
 	inbound := session.InboundFromContext(ctx)
 	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
 		return func() {}, true
 	}
-	return beginSession(inbound.User.Email, inbound.User.SessionLimit)
+	return beginSession(sm, inbound.User.Email, inbound.User.SessionLimit)
 }
 
 type userSpeedLimiter struct {
@@ -359,6 +368,7 @@ func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router rou
 	d.router = router
 	d.policy = pm
 	d.stats = sm
+	initSessionStats(sm)
 	return nil
 }
 
@@ -402,7 +412,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			closeLink(outboundLink)
 			return inboundLink, outboundLink
 		}
-		releaseSession, ok := beginSession(user.Email, user.SessionLimit)
+		releaseSession, ok := beginSession(d.stats, user.Email, user.SessionLimit)
 		if !ok {
 			closeLink(inboundLink)
 			closeLink(outboundLink)
@@ -617,7 +627,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		ctx = session.ContextWithContent(ctx, content)
 	}
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
-	releaseSession, ok := beginSessionFromContext(ctx)
+	releaseSession, ok := beginSessionFromContext(ctx, d.stats)
 	if !ok {
 		closeLink(outbound)
 		return errors.New("session limit exceeded")

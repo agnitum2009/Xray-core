@@ -27,13 +27,17 @@ func NewStatsServer(manager feature_stats.Manager) StatsServiceServer {
 	}
 }
 
+// sessionCounterPrefix marks live gauges (session active/peak counts). They are
+// not accumulating counters, so reset requests must not zero them.
+const sessionCounterPrefix = "sessions>>>"
+
 func (s *statsServer) GetStats(ctx context.Context, request *GetStatsRequest) (*GetStatsResponse, error) {
 	c := s.stats.GetCounter(request.Name)
 	if c == nil {
 		return nil, status.Error(codes.NotFound, request.Name+" not found.")
 	}
 	var value int64
-	if request.Reset_ {
+	if request.Reset_ && !strings.HasPrefix(request.Name, sessionCounterPrefix) {
 		value = c.Set(0)
 	} else {
 		value = c.Value()
@@ -167,7 +171,7 @@ func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest
 	s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
 		if strings.Contains(name, request.Pattern) {
 			var value int64
-			if request.Reset_ {
+			if request.Reset_ && !strings.HasPrefix(name, sessionCounterPrefix) {
 				value = c.Set(0)
 			} else {
 				value = c.Value()

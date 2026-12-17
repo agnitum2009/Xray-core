@@ -89,3 +89,45 @@ func TestQueryStats(t *testing.T) {
 		t.Error(r)
 	}
 }
+
+func TestQueryStatsDoesNotResetSessionGauges(t *testing.T) {
+	m, err := stats.NewManager(context.Background(), &stats.Config{})
+	common.Must(err)
+
+	version, err := m.RegisterCounter("sessions>>>version")
+	common.Must(err)
+	version.Set(1)
+
+	active, err := m.RegisterCounter("sessions>>>active>>>alice")
+	common.Must(err)
+	active.Set(2)
+
+	peak, err := m.RegisterCounter("sessions>>>peak>>>alice")
+	common.Must(err)
+	peak.Set(5)
+
+	traffic, err := m.RegisterCounter("user>>>alice>>>traffic>>>uplink")
+	common.Must(err)
+	traffic.Set(7)
+
+	s := NewStatsServer(m)
+	resp, err := s.QueryStats(context.Background(), &QueryStatsRequest{
+		Pattern: ">>>",
+		Reset_:  true,
+	})
+	common.Must(err)
+
+	got := map[string]int64{}
+	for _, st := range resp.Stat {
+		got[st.Name] = st.Value
+	}
+	if got["sessions>>>version"] != 1 || got["sessions>>>active>>>alice"] != 2 || got["sessions>>>peak>>>alice"] != 5 {
+		t.Fatalf("session gauges were reset: %v", got)
+	}
+	if got["user>>>alice>>>traffic>>>uplink"] != 7 || traffic.Value() != 0 {
+		t.Fatalf("traffic counter not reset after read: resp=%v stored=%d", got, traffic.Value())
+	}
+	if active.Value() != 2 || peak.Value() != 5 {
+		t.Fatalf("session gauges stored values changed: active=%d peak=%d", active.Value(), peak.Value())
+	}
+}
