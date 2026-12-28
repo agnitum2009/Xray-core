@@ -29,10 +29,15 @@ import (
 var errSniffingTimeout = errors.New("timeout on sniffing")
 
 var (
-	deviceLimitMu    sync.Mutex
-	deviceLimitUsers sync.Map // email -> *sync.Map(ip -> *atomic.Int32)
+	deviceLimitUsers sync.Map // email -> *deviceQuota
 	speedLimiters    sync.Map // email/direction -> *userSpeedLimiter
 )
+
+type deviceQuota struct {
+	mu      sync.Mutex
+	ips     map[string]uint32
+	devices uint32
+}
 
 type sessionLimitWriter struct {
 	buf.Writer
@@ -75,45 +80,56 @@ func allowDevice(ctx context.Context, email string, limit uint32, ip string) boo
 		return true
 	}
 
-	deviceLimitMu.Lock()
-	defer deviceLimitMu.Unlock()
-
-	rawIPs, _ := deviceLimitUsers.LoadOrStore(email, &sync.Map{})
-	ips := rawIPs.(*sync.Map)
-	rawCount, loaded := ips.LoadOrStore(ip, &atomic.Int32{})
-
-	if !loaded {
-		var devices uint32
-		ips.Range(func(_, _ any) bool {
-			devices++
-			return devices <= limit
-		})
-
-		if devices > limit {
-
-			ips.Delete(ip)
-			return false
+	for {
+		var q *deviceQuota
+		if raw, ok := deviceLimitUsers.Load(email); ok {
+			q = raw.(*deviceQuota)
+		} else {
+			candidate := &deviceQuota{ips: make(map[string]uint32)}
+			raw, _ := deviceLimitUsers.LoadOrStore(email, candidate)
+			q = raw.(*deviceQuota)
 		}
-	}
 
-	count := rawCount.(*atomic.Int32)
-	count.Add(1)
-	context.AfterFunc(ctx, func() {
-		deviceLimitMu.Lock()
-		defer deviceLimitMu.Unlock()
-		if count.Add(-1) <= 0 {
-			ips.Delete(ip)
-			empty := true
-			ips.Range(func(_, _ any) bool {
-				empty = false
+		q.mu.Lock()
+		cur, ok := deviceLimitUsers.Load(email)
+		if !ok || cur != q {
+			q.mu.Unlock()
+			continue
+		}
+
+		refs, exists := q.ips[ip]
+		if exists {
+			q.ips[ip] = refs + 1
+		} else {
+			if q.devices >= limit {
+				q.mu.Unlock()
 				return false
-			})
-			if empty {
-				deviceLimitUsers.Delete(email)
 			}
+			q.ips[ip] = 1
+			q.devices++
 		}
-	})
-	return true
+		q.mu.Unlock()
+
+		context.AfterFunc(ctx, func() {
+			q.mu.Lock()
+			refs, ok := q.ips[ip]
+			if ok {
+				if refs <= 1 {
+					delete(q.ips, ip)
+					if q.devices > 0 {
+						q.devices--
+					}
+				} else {
+					q.ips[ip] = refs - 1
+				}
+			}
+			if q.devices == 0 {
+				deviceLimitUsers.CompareAndDelete(email, q)
+			}
+			q.mu.Unlock()
+		})
+		return true
+	}
 }
 
 func closeLink(link *transport.Link) {
@@ -459,7 +475,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 	return inboundLink, outboundLink, false
 }
 
-func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) *transport.Link {
+func wrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) (*transport.Link, bool) {
 	sessionInbound := session.InboundFromContext(ctx)
 	var user *protocol.MemoryUser
 	if sessionInbound != nil {
@@ -471,7 +487,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 	if user != nil && len(user.Email) > 0 {
 		if sessionInbound != nil && !allowDevice(ctx, user.Email, user.DeviceLimit, sessionInbound.Source.Address.String()) {
 			closeLink(link)
-			return link
+			return link, false
 		}
 		p := policyManager.ForLevel(user.Level)
 		if p.Stats.UserUplink {
@@ -501,6 +517,11 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		link.Writer = newSpeedLimitWriter(ctx, link.Writer, user.Email, "down", downLimit)
 	}
 
+	return link, true
+}
+
+func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) *transport.Link {
+	link, _ = wrapLink(ctx, policyManager, statsManager, link)
 	return link
 }
 
@@ -624,12 +645,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		content = new(session.Content)
 		ctx = session.ContextWithContent(ctx, content)
 	}
-	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
-	if sessionInbound := session.InboundFromContext(ctx); sessionInbound != nil && sessionInbound.User != nil {
-		if !allowDevice(ctx, sessionInbound.User.Email, sessionInbound.User.DeviceLimit, sessionInbound.Source.Address.String()) {
-			closeLink(outbound)
-			return errors.New("device limit exceeded").AtInfo()
-		}
+	outbound, allowed := wrapLink(ctx, d.policy, d.stats, outbound)
+	if !allowed {
+		return errors.New("device limit exceeded").AtInfo()
 	}
 	releaseSession, ok := d.beginSessionFromContext(ctx)
 	if !ok {

@@ -55,6 +55,13 @@ func (m *Manager) RegisterCounter(name string) (stats.Counter, error) {
 
 // GetOrRegisterCounter implements stats.Manager.
 func (m *Manager) GetOrRegisterCounter(name string) (stats.Counter, error) {
+	m.access.RLock()
+	if c, found := m.counters[name]; found {
+		m.access.RUnlock()
+		return c, nil
+	}
+	m.access.RUnlock()
+
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -118,6 +125,13 @@ func (m *Manager) RegisterOnlineMap(name string) (stats.OnlineMap, error) {
 
 // GetOrRegisterOnlineMap implements stats.Manager.
 func (m *Manager) GetOrRegisterOnlineMap(name string) (stats.OnlineMap, error) {
+	m.access.RLock()
+	if om, found := m.onlineMaps[name]; found {
+		m.access.RUnlock()
+		return om, nil
+	}
+	m.access.RUnlock()
+
 	m.access.Lock()
 	defer m.access.Unlock()
 
