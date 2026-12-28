@@ -5,6 +5,7 @@ import (
 	"context"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/log"
@@ -120,10 +121,25 @@ type ExportOptionHolder struct {
 
 type ExportOption func(*ExportOptionHolder)
 
-// New returns a new error object with message formed from given arguments.
-func New(msg ...interface{}) *Error {
-	pc, _, _, _ := runtime.Caller(1)
-	details := runtime.FuncForPC(pc).Name()
+type callerNameEntry struct {
+	pc   uintptr
+	name string
+}
+
+// Bounded, allocation-free lookup table trading ~32 KiB of RAM for repeated FuncForPC lookups.
+var callerNameCache [1024]atomic.Pointer[callerNameEntry]
+
+func callerName(pc uintptr) string {
+	idx := (uint64(pc) * 0x9E3779B97F4A7C15) >> 54
+	slot := &callerNameCache[idx]
+	if entry := slot.Load(); entry != nil && entry.pc == pc {
+		return entry.name
+	}
+	function := runtime.FuncForPC(pc)
+	if function == nil {
+		return ""
+	}
+	details := function.Name()
 	if len(details) >= trim {
 		details = details[trim:]
 	}
@@ -131,10 +147,29 @@ func New(msg ...interface{}) *Error {
 	if i > 0 {
 		details = details[:i]
 	}
+	slot.Store(&callerNameEntry{pc: pc, name: details})
+	return details
+}
+
+func effectiveLogSeverity(severity log.Severity, inner error) log.Severity {
+	sev := severity
+	if inner != nil {
+		if s, ok := inner.(hasSeverity); ok {
+			if as := s.Severity(); as < sev {
+				sev = as
+			}
+		}
+	}
+	return sev
+}
+
+// New returns a new error object with message formed from given arguments.
+func New(msg ...interface{}) *Error {
+	pc, _, _, _ := runtime.Caller(1)
 	return &Error{
 		message:  msg,
 		severity: log.Severity_Info,
-		caller:   details,
+		caller:   callerName(pc),
 	}
 }
 
@@ -171,19 +206,14 @@ func LogErrorInner(ctx context.Context, inner error, msg ...interface{}) {
 }
 
 func doLog(ctx context.Context, inner error, severity log.Severity, msg ...interface{}) {
+	if !log.ShouldLog(effectiveLogSeverity(severity, inner)) {
+		return
+	}
 	pc, _, _, _ := runtime.Caller(2)
-	details := runtime.FuncForPC(pc).Name()
-	if len(details) >= trim {
-		details = details[trim:]
-	}
-	i := strings.Index(details, ".")
-	if i > 0 {
-		details = details[:i]
-	}
 	err := &Error{
 		message:  msg,
 		severity: severity,
-		caller:   details,
+		caller:   callerName(pc),
 		inner:    inner,
 	}
 	if ctx != nil && ctx != context.Background() {

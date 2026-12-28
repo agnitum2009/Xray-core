@@ -27,6 +27,26 @@ func (m *GeneralMessage) String() string {
 	return serial.Concat("[", m.Severity, "] ", m.Content)
 }
 
+// SeverityFilter is an optional interface for handlers that can filter by severity.
+type SeverityFilter interface {
+	ShouldLog(severity Severity) bool
+}
+
+// ShouldLog reports whether the current handler accepts a severity.
+func ShouldLog(severity Severity) bool {
+	logHandler.RLock()
+	defer logHandler.RUnlock()
+
+	h := logHandler.Handler
+	if h == nil {
+		return false
+	}
+	if filter, ok := h.(SeverityFilter); ok {
+		return filter.ShouldLog(severity)
+	}
+	return true
+}
+
 // Record writes a message into log stream.
 func Record(msg Message) {
 	logHandler.Handle(msg)

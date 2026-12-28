@@ -186,9 +186,8 @@ func (r *AuthenticationReader) readInternal(soft bool, mb *buf.MultiBuffer) erro
 	}
 
 	payload := bytespool.Alloc(int32(size))
-	defer bytespool.Free(payload)
-
 	if _, err := io.ReadFull(r.reader, payload[:size]); err != nil {
+		bytespool.Free(payload)
 		return err
 	}
 
@@ -196,10 +195,18 @@ func (r *AuthenticationReader) readInternal(soft bool, mb *buf.MultiBuffer) erro
 
 	rb, err := r.auth.Open(payload[:0], payload[:size])
 	if err != nil {
+		bytespool.Free(payload)
 		return err
 	}
 
+	// When Open wrote plaintext in place at the start of payload, hand the pooled
+	// backing array directly to the consumer instead of copying via MergeBytes.
+	if len(rb) <= len(payload) && (len(rb) == 0 || &rb[0] == &payload[0]) {
+		*mb = append(*mb, buf.FromPoolBytes(payload, int32(len(rb))))
+		return nil
+	}
 	*mb = buf.MergeBytes(*mb, rb)
+	bytespool.Free(payload)
 	return nil
 }
 

@@ -221,6 +221,8 @@ func startXray() (core.Server, error) {
 		return nil, errors.New("failed to load config files: [", configFiles.String(), "]").Base(err)
 	}
 
+	applyDefaultGCPercent()
+
 	server, err := core.New(c)
 	if err != nil {
 		return nil, errors.New("failed to create server").Base(err)

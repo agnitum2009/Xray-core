@@ -141,6 +141,13 @@ func (g *Instance) Handle(msg log.Message) {
 	}
 }
 
+// ShouldLog reports whether Handle would forward a GeneralMessage of severity.
+func (g *Instance) ShouldLog(severity log.Severity) bool {
+	g.RLock()
+	defer g.RUnlock()
+	return g.active && g.errorLogger != nil && severity <= g.config.ErrorLogLevel
+}
+
 // Close implements common.Closable.Close().
 func (g *Instance) Close() error {
 	errors.LogDebug(context.Background(), "Logger closing")

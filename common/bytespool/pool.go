@@ -2,71 +2,112 @@ package bytespool
 
 import "sync"
 
-func createAllocFunc(size int32) func() interface{} {
-	return func() interface{} {
-		return make([]byte, size)
-	}
-}
-
-// The following parameters controls the size of buffer pools.
-// There are numPools pools. Starting from 2k size, the size of each pool is sizeMulti of the previous one.
-// Package buf is guaranteed to not use buffers larger than the largest pool.
-// Other packets may use larger buffers.
 const (
 	numPools  = 4
 	sizeMulti = 4
 )
 
-var (
-	pool     [numPools]sync.Pool
-	poolSize [numPools]int32
-)
+var poolSize = [numPools]int32{2048, 8192, 32768, 131072}
 
-func init() {
-	size := int32(2048)
-	for i := 0; i < numPools; i++ {
-		pool[i] = sync.Pool{
-			New: createAllocFunc(size),
-		}
-		poolSize[i] = size
-		size *= sizeMulti
-	}
+// legacyPools keeps GetPool's historical []byte element contract for external callers.
+// It is unused by internal Alloc/Free so typed pointer pools never mix element types.
+var legacyPools = [numPools]sync.Pool{
+	{New: func() any { return make([]byte, 2048) }},
+	{New: func() any { return make([]byte, 8192) }},
+	{New: func() any { return make([]byte, 32768) }},
+	{New: func() any { return make([]byte, 131072) }},
 }
 
-// GetPool returns a sync.Pool that generates bytes array with at least the given size.
-// It may return nil if no such pool exists.
-//
-// xray:api:stable
+var (
+	pool2K   = sync.Pool{New: func() any { return new([2048]byte) }}
+	pool8K   = sync.Pool{New: func() any { return new([8192]byte) }}
+	pool32K  = sync.Pool{New: func() any { return new([32768]byte) }}
+	pool128K = sync.Pool{New: func() any { return new([131072]byte) }}
+)
+
+// GetPool returns a sync.Pool yielding []byte values, preserving the stable API contract.
 func GetPool(size int32) *sync.Pool {
-	for idx, ps := range poolSize {
-		if size <= ps {
-			return &pool[idx]
+	for i := 0; i < numPools; i++ {
+		if size <= poolSize[i] {
+			return &legacyPools[i]
 		}
 	}
 	return nil
 }
 
-// Alloc returns a byte slice with at least the given size. Minimum size of returned slice is 2048.
-//
-// xray:api:stable
+func get2K() []byte {
+	p := pool2K.Get().(*[2048]byte)
+	return p[:]
+}
+
+func get8K() []byte {
+	p := pool8K.Get().(*[8192]byte)
+	return p[:]
+}
+
+func get32K() []byte {
+	p := pool32K.Get().(*[32768]byte)
+	return p[:]
+}
+
+func get128K() []byte {
+	p := pool128K.Get().(*[131072]byte)
+	return p[:]
+}
+
+func put2K(b []byte) {
+	pool2K.Put((*[2048]byte)(b[:2048]))
+}
+
+func put8K(b []byte) {
+	pool8K.Put((*[8192]byte)(b[:8192]))
+}
+
+func put32K(b []byte) {
+	pool32K.Put((*[32768]byte)(b[:32768]))
+}
+
+func put128K(b []byte) {
+	pool128K.Put((*[131072]byte)(b[:131072]))
+}
+
+// Alloc returns a byte slice from a size-class pool (pool-sized length) or a new slice for very large requests.
 func Alloc(size int32) []byte {
-	pool := GetPool(size)
-	if pool != nil {
-		return pool.Get().([]byte)
+	if size <= 2048 {
+		return get2K()
+	}
+	if size <= 8192 {
+		return get8K()
+	}
+	if size <= 32768 {
+		return get32K()
+	}
+	if size <= 131072 {
+		return get128K()
 	}
 	return make([]byte, size)
 }
 
-// Free puts a byte slice into the internal pool.
-//
-// xray:api:stable
+// Free returns a pooled backing array by pointer without boxing a slice header.
 func Free(b []byte) {
-	size := int32(cap(b))
-	b = b[0:cap(b)]
-	for i := numPools - 1; i >= 0; i-- {
-		if size >= poolSize[i] {
-			pool[i].Put(b)
-			return
-		}
+	c := cap(b)
+	if c == 0 {
+		return
+	}
+	b = b[:c]
+	if c >= 131072 {
+		put128K(b)
+		return
+	}
+	if c >= 32768 {
+		put32K(b)
+		return
+	}
+	if c >= 8192 {
+		put8K(b)
+		return
+	}
+	if c >= 2048 {
+		put2K(b)
 	}
 }

@@ -16,7 +16,22 @@ const (
 
 var ErrBufferFull = errors.New("buffer is full")
 
-var pool = bytespool.GetPool(Size)
+var byteArrayPool = sync.Pool{
+	New: func() any {
+		return new([Size]byte)
+	},
+}
+
+func getBufferBytes() []byte {
+	p := byteArrayPool.Get().(*[Size]byte)
+	return p[:]
+}
+
+func putBufferBytes(p []byte) {
+	if cap(p) == Size {
+		byteArrayPool.Put((*[Size]byte)(p[:Size]))
+	}
+}
 
 var bufferHeaderPool = &sync.Pool{New: func() any { return &Buffer{} }}
 
@@ -43,13 +58,7 @@ type Buffer struct {
 
 func newPooledBuffer() *Buffer {
 	b := bufferHeaderPool.Get().(*Buffer)
-	p := pool.Get().([]byte)
-	if cap(p) >= Size {
-		p = p[:Size]
-	} else {
-		p = make([]byte, Size)
-	}
-	b.v = p
+	b.v = getBufferBytes()
 	b.start = 0
 	b.end = 0
 	b.ownership = pooledHeader
@@ -59,15 +68,8 @@ func newPooledBuffer() *Buffer {
 
 // New creates a Buffer with 0 length and 8K capacity, managed.
 func New() *Buffer {
-	buf := pool.Get().([]byte)
-	if cap(buf) >= Size {
-		buf = buf[:Size]
-	} else {
-		buf = make([]byte, Size)
-	}
-
 	return &Buffer{
-		v: buf,
+		v: getBufferBytes(),
 	}
 }
 
@@ -100,15 +102,19 @@ func FromBytes(b []byte) *Buffer {
 // StackNew creates a new Buffer object on stack, managed.
 // This method is for buffers that is released in the same function.
 func StackNew() Buffer {
-	buf := pool.Get().([]byte)
-	if cap(buf) >= Size {
-		buf = buf[:Size]
-	} else {
-		buf = make([]byte, Size)
-	}
-
 	return Buffer{
-		v: buf,
+		v: getBufferBytes(),
+	}
+}
+
+// FromPoolBytes wraps a full bytespool slice; callers guarantee 0 <= n <= len(data).
+// v keeps the entire pooled slice so Release returns it to its exact bytespool bucket.
+func FromPoolBytes(data []byte, n int32) *Buffer {
+	return &Buffer{
+		v:         data,
+		start:     0,
+		end:       n,
+		ownership: bytespools,
 	}
 }
 
@@ -135,9 +141,7 @@ func (b *Buffer) Release() {
 
 	switch own {
 	case managed, pooledHeader:
-		if cap(p) == Size {
-			pool.Put(p)
-		}
+		putBufferBytes(p)
 	case bytespools:
 		bytespool.Free(p)
 	}

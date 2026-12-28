@@ -9,8 +9,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"io"
-	"math/big"
 	"runtime"
 	"strconv"
 	"time"
@@ -527,6 +527,22 @@ func ReshapeMultiBuffer(_ context.Context, buffer buf.MultiBuffer) buf.MultiBuff
 	return mb2
 }
 
+func randomBelow(max uint32, ctx context.Context) uint32 {
+	if max <= 1 {
+		return 0
+	}
+	bound := uint64(max)
+	threshold := -bound % bound
+	var buf8 [8]byte
+	for {
+		_, _ = rand.Read(buf8[:])
+		v := binary.LittleEndian.Uint64(buf8[:])
+		if v >= threshold {
+			return uint32(v % bound)
+		}
+	}
+}
+
 // XtlsPadding add padding to eliminate length signature during tls handshake
 func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool, ctx context.Context, testseed []uint32) *buf.Buffer {
 	var contentLen int32 = 0
@@ -535,17 +551,9 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
 		contentLen = b.Len()
 	}
 	if contentLen < int32(testseed[0]) && longPadding {
-		l, err := rand.Int(rand.Reader, big.NewInt(int64(testseed[1])))
-		if err != nil {
-			errors.LogDebugInner(ctx, err, "failed to generate padding")
-		}
-		paddingLen = int32(l.Int64()) + int32(testseed[2]) - contentLen
+		paddingLen = int32(randomBelow(testseed[1], ctx)) + int32(testseed[2]) - contentLen
 	} else {
-		l, err := rand.Int(rand.Reader, big.NewInt(int64(testseed[3])))
-		if err != nil {
-			errors.LogDebugInner(ctx, err, "failed to generate padding")
-		}
-		paddingLen = int32(l.Int64())
+		paddingLen = int32(randomBelow(testseed[3], ctx))
 	}
 	if paddingLen > buf.Size-21-contentLen {
 		paddingLen = buf.Size - 21 - contentLen
