@@ -13,18 +13,41 @@ import (
 )
 
 type allocStrategy struct {
-	current uint32
+	current  uint32
+	lowReads uint8
 }
 
 func (s *allocStrategy) Current() uint32 {
 	return s.current
 }
 
-func (s *allocStrategy) Adjust(n uint32) {
-	if n >= s.current {
-		s.current *= 2
+// Adjust adapts iovec capacity using the number of bytes read in the last batch.
+// Reads >= Size grow capacity, medium reads keep it, and only sustained tiny
+// reads shrink it. Non-blocking readv returns immediately available bytes and
+// never delays small packets to fill iovecs.
+func (s *allocStrategy) Adjust(nBytes uint32) {
+	if nBytes >= uint32(Size) {
+		next := s.current * 2
+		need := (nBytes + uint32(Size) - 1) / uint32(Size)
+		if need > next {
+			next = need
+		}
+		s.current = next
+		s.lowReads = 0
+	} else if nBytes >= uint32(Size)/2 {
+		if s.current == 0 {
+			s.current = 1
+		}
+		s.lowReads = 0
 	} else {
-		s.current = n
+		s.lowReads++
+		if s.lowReads >= 3 {
+			s.current /= 2
+			if s.current < 1 {
+				s.current = 1
+			}
+			s.lowReads = 0
+		}
 	}
 
 	if s.current > 16 {
@@ -60,11 +83,14 @@ type ReadVReader struct {
 	mr      multiReader
 	alloc   allocStrategy
 	counter stats.Counter
+	read    func(uintptr) bool
+	nBytes  int32
+	readErr error
 }
 
 // NewReadVReader creates a new ReadVReader.
 func NewReadVReader(reader io.Reader, rawConn syscall.RawConn, counter stats.Counter) *ReadVReader {
-	return &ReadVReader{
+	r := &ReadVReader{
 		Reader:  reader,
 		rawConn: rawConn,
 		alloc: allocStrategy{
@@ -73,20 +99,25 @@ func NewReadVReader(reader io.Reader, rawConn syscall.RawConn, counter stats.Cou
 		mr:      newMultiReader(),
 		counter: counter,
 	}
+	r.read = r.readFD
+	return r
+}
+
+func (r *ReadVReader) readFD(fd uintptr) bool {
+	r.nBytes, r.readErr = r.mr.Read(fd)
+	return r.nBytes >= 0 || r.readErr != nil
 }
 
 func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 	bs := r.alloc.Alloc()
 
 	r.mr.Init(bs)
-	var nBytes int32
-	var readErr error
-	err := r.rawConn.Read(func(fd uintptr) bool {
-		nBytes, readErr = r.mr.Read(fd)
-		return nBytes >= 0 || readErr != nil
-	})
+	r.nBytes = 0
+	r.readErr = nil
+	err := r.rawConn.Read(r.read)
 	r.mr.Clear()
 
+	nBytes, readErr := r.nBytes, r.readErr
 	if err == nil {
 		err = readErr
 	}
@@ -127,8 +158,8 @@ func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
 		if b == nil {
 			return nil, err
 		}
-		if b.IsFull() {
-			r.alloc.Adjust(1)
+		if b.Len() > 0 {
+			r.alloc.Adjust(uint32(b.Len()))
 		}
 		if r.counter != nil {
 			r.counter.Add(int64(b.Len()))
@@ -143,7 +174,7 @@ func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.alloc.Adjust(uint32(len(mb)))
+	r.alloc.Adjust(uint32(mb.Len()))
 	return mb, nil
 }
 
