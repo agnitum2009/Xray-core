@@ -66,6 +66,11 @@ func newPooledBuffer() *Buffer {
 	return b
 }
 
+// NewPooled returns an empty standard-size Buffer from the header and byte array pools.
+// Its capacity is Size. Ownership is transferred to the caller, and Release
+// recycles both the header and the byte array.
+func NewPooled() *Buffer { return newPooledBuffer() }
+
 // New creates a Buffer with 0 length and 8K capacity, managed.
 func New() *Buffer {
 	return &Buffer{

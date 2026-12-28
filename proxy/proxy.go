@@ -238,6 +238,8 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			newbuffer := XtlsUnpadding(b, w.trafficState, w.isUplink, w.ctx)
 			if newbuffer.Len() > 0 {
 				mb2 = append(mb2, newbuffer)
+			} else {
+				newbuffer.Release()
 			}
 		}
 		buffer = mb2
@@ -284,6 +286,45 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		readerConn, readCounter, _ := UnwrapRawConn(w.conn)
 		w.directReadCounter = readCounter
 		w.Reader = buf.NewReader(readerConn)
+	}
+	if !*switchToDirectCopy && !*withinPaddingBuffers && w.trafficState.NumberOfPacketToFilter <= 0 {
+		return coalesceVisionBufferedRecords(w, buffer, err)
+	}
+	return buffer, err
+}
+
+// coalesceVisionBufferedRecords locally batches records already decrypted or
+// fully buffered by uTLS without extra socket reads or delaying small packets.
+func coalesceVisionBufferedRecords(w *VisionReader, buffer buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
+	for steps := 0; steps < 16 && buffer.Len() < 64*1024; steps++ {
+		ready := false
+		if w.input != nil && w.input.Len() > 0 {
+			ready = true
+		}
+		if !ready && w.rawInput != nil && w.rawInput.Len() >= 5 {
+			hdr := w.rawInput.Bytes()[:5]
+			if hdr[1] == 0x03 {
+				recLen := int(hdr[3])<<8 | int(hdr[4])
+				if recLen > 0 && recLen <= 18432 && w.rawInput.Len() >= 5+recLen {
+					ready = true
+				}
+			}
+		}
+		if !ready {
+			break
+		}
+		more, merr := w.Reader.ReadMultiBuffer()
+		for _, b := range more {
+			if b != nil {
+				buffer = append(buffer, b)
+			}
+		}
+		if merr != nil {
+			if err == nil {
+				err = merr
+			}
+			break
+		}
 	}
 	return buffer, err
 }
@@ -373,11 +414,6 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			if isComplete && end < mb.Len() {
 				var head buf.MultiBuffer
 				rest, head = buf.SplitSize(mb, end)
-				if n := head.Len(); n < end {
-					var tail buf.MultiBuffer
-					rest, tail = buf.SplitSize(rest, end-n)
-					head = append(head, tail...)
-				}
 				mb = head
 			}
 			mb = ReshapeMultiBuffer(w.ctx, mb)
@@ -629,7 +665,7 @@ func XtlsUnpadding(b *buf.Buffer, s *TrafficState, isUplink bool, ctx context.Co
 			return b
 		}
 	}
-	newbuffer := buf.New()
+	newbuffer := buf.NewPooled()
 	for b.Len() > 0 {
 		if *remainingCommand > 0 {
 			data, err := b.ReadByte()

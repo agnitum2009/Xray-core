@@ -169,14 +169,18 @@ func SplitFirst(mb MultiBuffer) (MultiBuffer, *Buffer) {
 	return mb, b
 }
 
-// SplitSize splits the beginning of the MultiBuffer into another one, for at most size bytes.
+// SplitSize splits mb into (tail, head) where head contains exactly size bytes
+// (or all bytes when size >= mb.Len()) and tail contains the remainder.
 func SplitSize(mb MultiBuffer, size int32) (MultiBuffer, MultiBuffer) {
 	if len(mb) == 0 {
 		return mb, nil
 	}
+	if size <= 0 {
+		return mb, nil
+	}
 
 	if mb[0].Len() > size {
-		b := New()
+		b := NewPooled()
 		copy(b.Extend(size), mb[0].BytesTo(size))
 		mb[0].Advance(size)
 		return mb, MultiBuffer{b}
@@ -187,6 +191,14 @@ func SplitSize(mb MultiBuffer, size int32) (MultiBuffer, MultiBuffer) {
 	endIndex := -1
 	for i := range mb {
 		if totalBytes+mb[i].Len() > size {
+			// Cut falls inside mb[i]: copy the leading (size-totalBytes) bytes into
+			// head and advance mb[i] so tail starts exactly at byte offset size.
+			if rem := size - totalBytes; rem > 0 {
+				b := NewPooled()
+				copy(b.Extend(rem), mb[i].BytesTo(rem))
+				mb[i].Advance(rem)
+				r = append(r, b)
+			}
 			endIndex = i
 			break
 		}
