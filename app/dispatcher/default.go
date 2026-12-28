@@ -65,8 +65,9 @@ func (d *DefaultDispatcher) beginSessionFromContext(ctx context.Context) (func()
 }
 
 type userSpeedLimiter struct {
+	mu      sync.Mutex
 	limit   uint64
-	limiter *rate.Limiter
+	limiter atomic.Pointer[rate.Limiter]
 }
 
 func allowDevice(ctx context.Context, email string, limit uint32, ip string) bool {
@@ -126,47 +127,75 @@ func closeLink(link *transport.Link) {
 }
 
 type speedLimitWriter struct {
-	ctx     context.Context
-	writer  buf.Writer
-	limiter *rate.Limiter
+	ctx    context.Context
+	writer buf.Writer
+	state  *userSpeedLimiter
 }
 
 func speedLimitKey(email, direction string) string {
-	return email + "\x00" + direction
+	return strings.ToLower(email) + "\x00" + direction
 }
 
-func getSpeedLimiter(email, direction string, bytesPerSecond uint64) *rate.Limiter {
-	if bytesPerSecond == 0 || email == "" {
+func (s *userSpeedLimiter) setLimit(limit uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.limit == limit {
+		return
+	}
+	s.limit = limit
+	s.limiter.Store(newTokenLimiter(limit))
+}
+
+func (s *userSpeedLimiter) current() *rate.Limiter {
+	return s.limiter.Load()
+}
+
+func newTokenLimiter(limit uint64) *rate.Limiter {
+	if limit == 0 {
 		return nil
 	}
-	key := speedLimitKey(email, direction)
-	if raw, ok := speedLimiters.Load(key); ok {
-		current := raw.(*userSpeedLimiter)
-		if current.limit == bytesPerSecond {
-			return current.limiter
-		}
+
+	maxInt := int(^uint(0) >> 1)
+	burst := maxInt
+	if limit <= uint64(maxInt) {
+		burst = int(limit)
 	}
-	burst := int(bytesPerSecond)
 	if burst < buf.Size {
 		burst = buf.Size
 	}
-	created := &userSpeedLimiter{
-		limit:   bytesPerSecond,
-		limiter: rate.NewLimiter(rate.Limit(bytesPerSecond), burst),
+	return rate.NewLimiter(rate.Limit(limit), burst)
+}
+
+func lookupSpeedState(email, direction string, initial uint64) *userSpeedLimiter {
+	key := speedLimitKey(email, direction)
+	if value, ok := speedLimiters.Load(key); ok {
+		return value.(*userSpeedLimiter)
 	}
-	speedLimiters.Store(key, created)
-	return created.limiter
+
+	state := &userSpeedLimiter{limit: initial}
+	state.limiter.Store(newTokenLimiter(initial))
+	value, _ := speedLimiters.LoadOrStore(key, state)
+	return value.(*userSpeedLimiter)
+}
+
+// SyncUserSpeedLimits applies the authoritative upload and download speed limits for email.
+func SyncUserSpeedLimits(email string, upLimit, downLimit uint64) {
+	if email == "" {
+		return
+	}
+	lookupSpeedState(email, "up", upLimit).setLimit(upLimit)
+	lookupSpeedState(email, "down", downLimit).setLimit(downLimit)
 }
 
 func newSpeedLimitWriter(ctx context.Context, writer buf.Writer, email, direction string, bytesPerSecond uint64) buf.Writer {
-	limiter := getSpeedLimiter(email, direction, bytesPerSecond)
-	if limiter == nil {
+	if email == "" {
 		return writer
 	}
 	return &speedLimitWriter{
-		ctx:     ctx,
-		writer:  writer,
-		limiter: limiter,
+		ctx:    ctx,
+		writer: writer,
+		state:  lookupSpeedState(email, direction, bytesPerSecond),
 	}
 }
 
@@ -187,8 +216,10 @@ func waitSpeedLimit(ctx context.Context, limiter *rate.Limiter, bytes int) error
 }
 
 func (w *speedLimitWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	if err := waitSpeedLimit(w.ctx, w.limiter, int(mb.Len())); err != nil {
-		return err
+	if limiter := w.state.current(); limiter != nil {
+		if err := waitSpeedLimit(w.ctx, limiter, int(mb.Len())); err != nil {
+			return err
+		}
 	}
 	return w.writer.WriteMultiBuffer(mb)
 }
@@ -202,20 +233,19 @@ func (w *speedLimitWriter) Interrupt() {
 }
 
 type speedLimitReader struct {
-	ctx     context.Context
-	reader  buf.Reader
-	limiter *rate.Limiter
+	ctx    context.Context
+	reader buf.Reader
+	state  *userSpeedLimiter
 }
 
 func newSpeedLimitReader(ctx context.Context, reader buf.Reader, email, direction string, bytesPerSecond uint64) buf.Reader {
-	limiter := getSpeedLimiter(email, direction, bytesPerSecond)
-	if limiter == nil {
+	if email == "" {
 		return reader
 	}
 	return &speedLimitReader{
-		ctx:     ctx,
-		reader:  reader,
-		limiter: limiter,
+		ctx:    ctx,
+		reader: reader,
+		state:  lookupSpeedState(email, direction, bytesPerSecond),
 	}
 }
 
@@ -224,9 +254,11 @@ func (r *speedLimitReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	if err != nil || mb.IsEmpty() {
 		return mb, err
 	}
-	if waitErr := waitSpeedLimit(r.ctx, r.limiter, int(mb.Len())); waitErr != nil {
-		mb = buf.ReleaseMulti(mb)
-		return nil, waitErr
+	if limiter := r.state.current(); limiter != nil {
+		if waitErr := waitSpeedLimit(r.ctx, limiter, int(mb.Len())); waitErr != nil {
+			mb = buf.ReleaseMulti(mb)
+			return nil, waitErr
+		}
 	}
 	return mb, nil
 }
@@ -420,12 +452,8 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		if downLimit == 0 {
 			downLimit = user.SpeedLimit
 		}
-		if upLimit > 0 {
-			inboundLink.Writer = newSpeedLimitWriter(ctx, inboundLink.Writer, user.Email, "up", upLimit)
-		}
-		if downLimit > 0 {
-			outboundLink.Writer = newSpeedLimitWriter(ctx, outboundLink.Writer, user.Email, "down", downLimit)
-		}
+		inboundLink.Writer = newSpeedLimitWriter(ctx, inboundLink.Writer, user.Email, "up", upLimit)
+		outboundLink.Writer = newSpeedLimitWriter(ctx, outboundLink.Writer, user.Email, "down", downLimit)
 	}
 
 	return inboundLink, outboundLink, false
@@ -469,12 +497,8 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		if downLimit == 0 {
 			downLimit = user.SpeedLimit
 		}
-		if upLimit > 0 {
-			link.Reader = newSpeedLimitReader(ctx, link.Reader, user.Email, "up", upLimit)
-		}
-		if downLimit > 0 {
-			link.Writer = newSpeedLimitWriter(ctx, link.Writer, user.Email, "down", downLimit)
-		}
+		link.Reader = newSpeedLimitReader(ctx, link.Reader, user.Email, "up", upLimit)
+		link.Writer = newSpeedLimitWriter(ctx, link.Writer, user.Email, "down", downLimit)
 	}
 
 	return link

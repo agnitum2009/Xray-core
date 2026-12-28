@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/xtls/xray-core/app/commander"
+	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
@@ -34,6 +35,8 @@ func getInbound(handler inbound.Handler) (proxy.Inbound, error) {
 	return gi.GetInbound(), nil
 }
 
+var applyUserSpeedLimits = dispatcher.SyncUserSpeedLimits
+
 // ApplyInbound implements InboundOperation.
 func (op *AddUserOperation) ApplyInbound(ctx context.Context, handler inbound.Handler) error {
 	p, err := getInbound(handler)
@@ -48,7 +51,17 @@ func (op *AddUserOperation) ApplyInbound(ctx context.Context, handler inbound.Ha
 	if err != nil {
 		return errors.New("failed to parse user").Base(err)
 	}
-	return um.AddUser(ctx, mUser)
+	if err := um.AddUser(ctx, mUser); err != nil {
+		return err
+	}
+	if mUser.Email != "" {
+		down := mUser.DownSpeedLimit
+		if down == 0 {
+			down = mUser.SpeedLimit
+		}
+		applyUserSpeedLimits(mUser.Email, mUser.UpSpeedLimit, down)
+	}
+	return nil
 }
 
 // ApplyInbound implements InboundOperation.

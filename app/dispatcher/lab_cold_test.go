@@ -10,10 +10,10 @@ import (
 
 func TestLabSpeedCold(t *testing.T) {
 	const rounds, workers = 100, 32
-	extraRounds, maxGrants := 0, 0
 	for round := range rounds {
 		email := fmt.Sprintf("cold-%d@example.test", round)
 		key := speedLimitKey(email, "down")
+		speedLimiters.Delete(key)
 		var ready, done sync.WaitGroup
 		start := make(chan struct{})
 		var got [workers]*speedLimitWriter
@@ -32,23 +32,20 @@ func TestLabSpeedCold(t *testing.T) {
 		now := time.Now()
 		grants := 0
 		for _, writer := range got {
-			if writer.limiter.AllowN(now, 1<<20) {
+			if writer.state != got[0].state || writer.state.current() == nil {
+				t.Fatalf("round %d: concurrent writers do not share one limiter state", round)
+			}
+			if writer.state.current().AllowN(now, 1<<20) {
 				grants++
 			}
 		}
 		warm := newSpeedLimitWriter(context.Background(), nil, email, "down", 1<<20).(*speedLimitWriter)
 		speedLimiters.Delete(key)
-		if warm.limiter.AllowN(now, 1) {
-			t.Fatalf("round %d: a later link got fresh tokens after all first-use buckets were drained", round)
+		if warm.state.current().AllowN(now, 1) {
+			t.Fatalf("round %d: canonical limiter has unspent burst after drain", round)
 		}
-		if grants == 0 {
-			t.Fatalf("round %d: no full grant", round)
+		if grants != 1 {
+			t.Fatalf("round %d: got %d full grants across concurrent first-use links, want exactly 1", round, grants)
 		}
-		if grants > 1 {
-			extraRounds++
-			t.Logf("round %d: %d full grants", round, grants)
-		}
-		maxGrants = max(maxGrants, grants)
 	}
-	t.Logf("rounds with extra grants: %d/%d; max grants: %d", extraRounds, rounds, maxGrants)
 }

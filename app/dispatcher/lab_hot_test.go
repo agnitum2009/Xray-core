@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,69 +14,56 @@ func TestLabSpeedHot(t *testing.T) {
 	const other = "lab-speed-other@example.invalid"
 	for _, customer := range []string{email, other} {
 		for _, direction := range []string{"up", "down"} {
-			defer speedLimiters.Delete(speedLimitKey(customer, direction))
+			t.Cleanup(func() { speedLimiters.Delete(speedLimitKey(customer, direction)) })
 		}
 	}
 
 	ctx := context.Background()
-	acquire := func(customer, direction string, speed uint64) *rate.Limiter {
-		if direction == "up" {
-			wrapped := newSpeedLimitReader(ctx, nil, customer, direction, speed)
-			if wrapped == nil {
-				return nil
-			}
-			return wrapped.(*speedLimitReader).limiter
-		}
-		wrapped := newSpeedLimitWriter(ctx, nil, customer, direction, speed)
-		if wrapped == nil {
-			return nil
-		}
-		return wrapped.(*speedLimitWriter).limiter
-	}
-
 	for _, direction := range []string{"up", "down"} {
 		t.Run(direction, func(t *testing.T) {
-			old := acquire(email, direction, 10<<20)
-			if old == nil || old.Limit() != 10<<20 {
-				t.Fatal("initial link did not get 10 MiB/s")
+			var state *userSpeedLimiter
+			if direction == "up" {
+				state = newSpeedLimitReader(ctx, nil, email, direction, 10<<20).(*speedLimitReader).state
+			} else {
+				state = newSpeedLimitWriter(ctx, nil, email, direction, 10<<20).(*speedLimitWriter).state
 			}
-			updated := acquire(email, direction, 2<<20)
-			if updated == nil || updated.Limit() != 2<<20 {
-				t.Fatal("new link did not get 2 MiB/s")
+			setDirection := func(rateBps uint64) {
+				if direction == "up" {
+					SyncUserSpeedLimits(email, rateBps, 10<<20)
+				} else {
+					SyncUserSpeedLimits(email, 10<<20, rateBps)
+				}
 			}
 
+			setDirection(2 << 20)
+			lim := state.current()
+			if lim == nil || lim.Limit() != rate.Limit(2<<20) {
+				t.Fatalf("existing link did not adopt 2 MiB/s: %+v", lim)
+			}
 			now := time.Now()
-			burstAllowed := updated.AllowN(now, updated.Burst())
-			oldAllowed := old.AllowN(now, 1)
-			if !burstAllowed {
-				t.Fatal("could not establish a depleted new bucket for the probe")
+			lim.AllowN(now, lim.Burst())
+			if lim.AllowN(now, 1) {
+				t.Fatal("limiter granted beyond shared burst")
 			}
-			// Characterize the baseline without making a stale bucket a required behavior.
-			t.Logf("%s old_Bps=%.0f new_Bps=%.0f shared=%t extra_grant=%t quota_ok=%t",
-				direction, old.Limit(), updated.Limit(), old == updated, oldAllowed,
-				old.Limit() == updated.Limit() && !oldAllowed)
 
-			if got := acquire(email, direction, 0); got != nil {
-				t.Fatalf("%s zero-speed limiter = %v, want nil", direction, got)
+			SyncUserSpeedLimits(strings.ToUpper(email), 3<<20, 3<<20)
+			if lim := state.current(); lim == nil || lim.Limit() != rate.Limit(3<<20) {
+				t.Fatalf("case-insensitive email sync did not update existing link: %+v", lim)
 			}
-			rateDuringClear := updated.Limit()
-			reloaded := acquire(email, direction, 2<<20)
-			if reloaded == nil || reloaded.Limit() != 2<<20 {
-				t.Fatal("re-enabled link did not get 2 MiB/s")
-			}
-			t.Logf("%s cleared_new_link=true existing_after_clear_Bps=%.0f reused_on_enable=%t",
-				direction, rateDuringClear, reloaded == updated)
 
-			oppositeDirection := "down"
-			if direction == "down" {
-				oppositeDirection = "up"
+			setDirection(0)
+			if lim := state.current(); lim != nil {
+				t.Fatalf("existing link still limited after clear: %v", lim.Limit())
 			}
-			if opposite := acquire(email, oppositeDirection, 2<<20); opposite == nil || opposite == reloaded {
-				t.Errorf("%s and %s limiters are not independent", direction, oppositeDirection)
-			}
-			if otherLimiter := acquire(other, direction, 2<<20); otherLimiter == nil || otherLimiter == reloaded {
-				t.Errorf("%s limiters are shared across customers", direction)
+			setDirection(2 << 20)
+			if lim := state.current(); lim == nil || lim.Limit() != rate.Limit(2<<20) {
+				t.Fatalf("existing link did not resume 2 MiB/s after clear: %+v", lim)
 			}
 		})
+	}
+
+	SyncUserSpeedLimits(other, 1<<20, 1<<20)
+	if lim := lookupSpeedState(other, "down", 1<<20).current(); lim == nil || lim.Limit() != rate.Limit(1<<20) {
+		t.Fatal("other customer limiter was not isolated")
 	}
 }
