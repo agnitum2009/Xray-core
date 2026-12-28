@@ -623,11 +623,15 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	bufferWriter.SetFlushNext()
 
 	if request.Command == protocol.RequestCommandRvs {
+		wrapped, ok := dispatcher.WrapLinkChecked(ctx, h.policyManager, h.stats, &transport.Link{Reader: clientReader, Writer: clientWriter})
+		if !ok {
+			return errors.New("reverse tunnel rejected by device or session limit")
+		}
 		r, err := h.GetReverse(account)
 		if err != nil {
 			return err
 		}
-		return r.NewMux(ctx, dispatcher.WrapLink(ctx, h.policyManager, h.stats, &transport.Link{Reader: clientReader, Writer: clientWriter}), h.observer)
+		return r.NewMux(ctx, wrapped, h.observer)
 	}
 
 	if err := dispatch.DispatchLink(

@@ -61,12 +61,28 @@ func wrapSessionLimitLink(link *transport.Link, release func()) {
 	link.Writer = &sessionLimitWriter{Writer: link.Writer, release: release}
 }
 
-func (d *DefaultDispatcher) beginSessionFromContext(ctx context.Context) (func(), bool) {
+func watchSessionRelease(ctx context.Context, release func()) {
+	if ctx == nil || release == nil {
+		return
+	}
+	context.AfterFunc(ctx, release)
+}
+
+func admitSessionForLink(ctx context.Context, tracker *stats.SessionTracker, link *transport.Link) bool {
+	if tracker == nil || ctx == nil {
+		return true
+	}
 	inbound := session.InboundFromContext(ctx)
 	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
-		return func() {}, true
+		return true
 	}
-	return d.sessions.Begin(inbound.User.Email, inbound.User.SessionLimit)
+	release, ok := tracker.Begin(inbound.User.Email, inbound.User.SessionLimit)
+	if !ok {
+		return false
+	}
+	wrapSessionLimitLink(link, release)
+	watchSessionRelease(ctx, release)
+	return true
 }
 
 type userSpeedLimiter struct {
@@ -439,6 +455,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		}
 		wrapSessionLimitLink(inboundLink, releaseSession)
 		wrapSessionLimitLink(outboundLink, releaseSession)
+		watchSessionRelease(ctx, releaseSession)
 
 		p := d.policy.ForLevel(user.Level)
 		if p.Stats.UserUplink {
@@ -520,8 +537,26 @@ func wrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 	return link, true
 }
 
+func WrapLinkChecked(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) (*transport.Link, bool) {
+	out, ok := wrapLink(ctx, policyManager, statsManager, link)
+	if !ok {
+		return out, false
+	}
+	var tracker *stats.SessionTracker
+	if statsManager != nil {
+		if p, ok := statsManager.(stats.SessionProvider); ok {
+			tracker = p.Sessions()
+		}
+	}
+	if tracker != nil && !admitSessionForLink(ctx, tracker, out) {
+		closeLink(out)
+		return out, false
+	}
+	return out, true
+}
+
 func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) *transport.Link {
-	link, _ = wrapLink(ctx, policyManager, statsManager, link)
+	link, _ = WrapLinkChecked(ctx, policyManager, statsManager, link)
 	return link
 }
 
@@ -649,12 +684,10 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	if !allowed {
 		return errors.New("device limit exceeded").AtInfo()
 	}
-	releaseSession, ok := d.beginSessionFromContext(ctx)
-	if !ok {
+	if !admitSessionForLink(ctx, d.sessions, outbound) {
 		closeLink(outbound)
 		return errors.New("session limit exceeded")
 	}
-	wrapSessionLimitLink(outbound, releaseSession)
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
 		d.routedDispatch(ctx, outbound, destination)
