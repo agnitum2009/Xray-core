@@ -1,11 +1,12 @@
 package mux
 
 import (
+	"encoding/binary"
+
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 )
 
@@ -63,6 +64,7 @@ func (w *Writer) writeMetaOnly() error {
 	meta := w.getNextFrameMeta()
 	b := buf.New()
 	if err := meta.WriteTo(b); err != nil {
+		b.Release()
 		return err
 	}
 	return w.writer.WriteMultiBuffer(buf.MultiBuffer{b})
@@ -74,16 +76,24 @@ func writeMetaWithFrame(writer buf.Writer, meta FrameMetadata, data buf.MultiBuf
 		frame.UDP = data[0].UDP
 	}
 	if err := meta.WriteTo(frame); err != nil {
+		frame.Release()
 		return err
 	}
-	if _, err := serial.WriteUint16(frame, uint16(data.Len())); err != nil {
-		return err
-	}
+	binary.BigEndian.PutUint16(frame.Extend(2), uint16(data.Len()))
 
-	mb2 := make(buf.MultiBuffer, 0, len(data)+1)
-	mb2 = append(mb2, frame)
-	mb2 = append(mb2, data...)
-	return writer.WriteMultiBuffer(mb2)
+	// chunk is exclusively owned by this call: SplitSize returns an independently
+	// allocated slice, and the packet path constructs a new one-element slice.
+	// Thus spare capacity can be used without changing mb or another call's data.
+	if cap(data) > len(data) {
+		out := data[:len(data)+1]
+		copy(out[1:], data[:len(data)])
+		out[0] = frame
+		return writer.WriteMultiBuffer(out)
+	}
+	out := make(buf.MultiBuffer, len(data)+1)
+	out[0] = frame
+	copy(out[1:], data)
+	return writer.WriteMultiBuffer(out)
 }
 
 func (w *Writer) writeData(mb buf.MultiBuffer) error {

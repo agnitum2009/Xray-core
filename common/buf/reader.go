@@ -1,6 +1,7 @@
 package buf
 
 import (
+	"encoding/binary"
 	"io"
 
 	"github.com/xtls/xray-core/common"
@@ -8,7 +9,7 @@ import (
 )
 
 func readOneUDP(r io.Reader) (*Buffer, error) {
-	b := New()
+	b := newPooledBuffer()
 	for i := 0; i < 64; i++ {
 		_, err := b.ReadFrom(r)
 		if !b.IsEmpty() {
@@ -26,7 +27,7 @@ func readOneUDP(r io.Reader) (*Buffer, error) {
 
 // ReadBuffer reads a Buffer from the given reader.
 func ReadBuffer(r io.Reader) (*Buffer, error) {
-	b := New()
+	b := newPooledBuffer()
 	n, err := b.ReadFrom(r)
 	if n > 0 {
 		return b, err
@@ -43,6 +44,7 @@ type BufferedReader struct {
 	Buffer MultiBuffer
 	// Splitter is a function to read bytes from MultiBuffer
 	Splitter func(MultiBuffer, []byte) (MultiBuffer, int)
+	scratch  [4]byte
 }
 
 // BufferedBytes returns the number of bytes that is cached in this reader.
@@ -52,20 +54,39 @@ func (r *BufferedReader) BufferedBytes() int32 {
 
 // ReadByte implements io.ByteReader.
 func (r *BufferedReader) ReadByte() (byte, error) {
-	var b [1]byte
-	_, err := r.Read(b[:])
-	return b[0], err
+	if r.Splitter == nil && len(r.Buffer) > 0 && r.Buffer[0].Len() > 1 {
+		v := r.Buffer[0].Byte(0)
+		r.Buffer[0].Advance(1)
+		return v, nil
+	}
+	r.scratch[0] = 0
+	_, err := r.Read(r.scratch[:1])
+	return r.scratch[0], err
+}
+
+// ReadUint16 reads a big-endian uint16 from internal buffers first.
+func (r *BufferedReader) ReadUint16() (uint16, error) {
+	if r.Splitter == nil && len(r.Buffer) > 0 && r.Buffer[0].Len() > 2 {
+		v := binary.BigEndian.Uint16(r.Buffer[0].Bytes())
+		r.Buffer[0].Advance(2)
+		return v, nil
+	}
+	if _, err := io.ReadFull(r, r.scratch[:2]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint16(r.scratch[:2]), nil
 }
 
 // Read implements io.Reader. It reads from internal buffer first (if available) and then reads from the underlying reader.
 func (r *BufferedReader) Read(b []byte) (int, error) {
-	spliter := r.Splitter
-	if spliter == nil {
-		spliter = SplitBytes
-	}
-
 	if !r.Buffer.IsEmpty() {
-		buffer, nBytes := spliter(r.Buffer, b)
+		var buffer MultiBuffer
+		var nBytes int
+		if r.Splitter == nil {
+			buffer, nBytes = SplitBytes(r.Buffer, b)
+		} else {
+			buffer, nBytes = r.Splitter(r.Buffer, b)
+		}
 		r.Buffer = buffer
 		if r.Buffer.IsEmpty() {
 			r.Buffer = nil
@@ -78,7 +99,12 @@ func (r *BufferedReader) Read(b []byte) (int, error) {
 		return 0, err
 	}
 
-	mb, nBytes := spliter(mb, b)
+	var nBytes int
+	if r.Splitter == nil {
+		mb, nBytes = SplitBytes(mb, b)
+	} else {
+		mb, nBytes = r.Splitter(mb, b)
+	}
 	if !mb.IsEmpty() {
 		r.Buffer = mb
 	}

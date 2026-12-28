@@ -32,7 +32,13 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		return nil, io.EOF
 	}
 
-	size, err := serial.ReadUint16(r.reader)
+	var size uint16
+	var err error
+	if br, ok := r.reader.(*buf.BufferedReader); ok {
+		size, err = br.ReadUint16()
+	} else {
+		size, err = serial.ReadUint16(r.reader)
+	}
 	if err != nil {
 		return nil, err
 	}

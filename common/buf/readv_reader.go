@@ -39,7 +39,7 @@ func (s *allocStrategy) Adjust(n uint32) {
 func (s *allocStrategy) Alloc() []*Buffer {
 	bs := make([]*Buffer, s.current)
 	for i := range bs {
-		bs[i] = New()
+		bs[i] = newPooledBuffer()
 	}
 	return bs
 }
@@ -107,6 +107,7 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 		if end > Size {
 			end = Size
 		}
+		bs[nBuf].start = 0
 		bs[nBuf].end = end
 		nBytes -= end
 		nBuf++

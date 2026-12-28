@@ -258,11 +258,15 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	if *switchToDirectCopy {
 		// XTLS Vision processes TLS-like conn's input and rawInput
-		if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
-			buffer, _ = buf.MergeMulti(buffer, inputBuffer)
+		if w.input.Len() > 0 {
+			if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
+				buffer, _ = buf.MergeMulti(buffer, inputBuffer)
+			}
 		}
-		if rawInputBuffer, err := buf.ReadFrom(w.rawInput); err == nil && !rawInputBuffer.IsEmpty() {
-			buffer, _ = buf.MergeMulti(buffer, rawInputBuffer)
+		if w.rawInput.Len() > 0 {
+			if rawInputBuffer, err := buf.ReadFrom(w.rawInput); err == nil && !rawInputBuffer.IsEmpty() {
+				buffer, _ = buf.MergeMulti(buffer, rawInputBuffer)
+			}
 		}
 		*w.input = bytes.Reader{} // release memory
 		w.input = nil
@@ -403,22 +407,25 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
-// IsCompleteRecord Is complete tls data record
+// IsCompleteRecord scans TLS record headers across MultiBuffers without copying payloads.
 func IsCompleteRecord(buffer buf.MultiBuffer) bool {
-	b := make([]byte, buffer.Len())
-	if buffer.Copy(b) != int(buffer.Len()) {
-		panic("impossible bytes allocation")
+	headerLen := 5
+	recordLen := 0
+	seg, off := 0, 0
+	for seg < len(buffer) && off >= int(buffer[seg].Len()) {
+		seg++
+		off = 0
 	}
-	var headerLen int = 5
-	var recordLen int
-
-	totalLen := len(b)
-	i := 0
-	for i < totalLen {
-		// record header: 0x17 0x3 0x3 + 2 bytes length
+	for seg < len(buffer) {
 		if headerLen > 0 {
-			data := b[i]
-			i++
+			segLen := int(buffer[seg].Len())
+			if off >= segLen {
+				seg++
+				off = 0
+				continue
+			}
+			data := buffer[seg].Bytes()[off]
+			off++
 			switch headerLen {
 			case 5:
 				if data != 0x17 {
@@ -435,60 +442,88 @@ func IsCompleteRecord(buffer buf.MultiBuffer) bool {
 			case 2:
 				recordLen = int(data) << 8
 			case 1:
-				recordLen = recordLen | int(data)
+				recordLen |= int(data)
 			}
 			headerLen--
 		} else if recordLen > 0 {
-			remaining := totalLen - i
+			remaining := 0
+			for k := seg; k < len(buffer); k++ {
+				if k == seg {
+					remaining += int(buffer[k].Len()) - off
+				} else {
+					remaining += int(buffer[k].Len())
+				}
+			}
 			if remaining < recordLen {
 				return false
-			} else {
-				i += recordLen
-				recordLen = 0
-				headerLen = 5
 			}
+			need := recordLen
+			for need > 0 && seg < len(buffer) {
+				avail := int(buffer[seg].Len()) - off
+				if avail <= 0 {
+					seg++
+					off = 0
+					continue
+				}
+				if need < avail {
+					off += need
+					need = 0
+				} else {
+					need -= avail
+					seg++
+					off = 0
+				}
+			}
+			recordLen = 0
+			headerLen = 5
 		} else {
 			return false
 		}
+		for seg < len(buffer) && off >= int(buffer[seg].Len()) {
+			seg++
+			off = 0
+		}
 	}
-	if headerLen == 5 && recordLen == 0 {
-		return true
-	}
-	return false
+	return headerLen == 5 && recordLen == 0
 }
 
 // ReshapeMultiBuffer prepare multi buffer for padding structure (max 21 bytes)
-func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBuffer {
+func ReshapeMultiBuffer(_ context.Context, buffer buf.MultiBuffer) buf.MultiBuffer {
 	needReshape := 0
 	for _, b := range buffer {
 		if b.Len() >= buf.Size-21 {
-			needReshape += 1
+			needReshape++
 		}
 	}
 	if needReshape == 0 {
 		return buffer
 	}
 	mb2 := make(buf.MultiBuffer, 0, len(buffer)+needReshape)
-	toPrint := ""
+	const limit = buf.Size - 21
 	for i, buffer1 := range buffer {
 		if buffer1.Len() >= buf.Size-21 {
-			index := int32(bytes.LastIndex(buffer1.Bytes(), TlsApplicationDataStart))
-			if index < 21 || index > buf.Size-21 {
+			data := buffer1.Bytes()
+			// Find the true last match from the end (direct byte compares, no
+			// Rabin-Karp hashing), then apply the original bounds check.
+			index := int32(-1)
+			for j := int32(len(data)) - 3; j >= 21; j-- {
+				if data[j] == 0x17 && data[j+1] == 0x03 && data[j+2] == 0x03 {
+					index = j
+					break
+				}
+			}
+			if index < 21 || index > limit {
 				index = buf.Size / 2
 			}
 			buffer2 := buf.New()
 			buffer2.Write(buffer1.BytesFrom(index))
 			buffer1.Resize(0, index)
 			mb2 = append(mb2, buffer1, buffer2)
-			toPrint += " " + strconv.Itoa(int(buffer1.Len())) + " " + strconv.Itoa(int(buffer2.Len()))
 		} else {
 			mb2 = append(mb2, buffer1)
-			toPrint += " " + strconv.Itoa(int(buffer1.Len()))
 		}
 		buffer[i] = nil
 	}
-	buffer = buffer[:0]
-	errors.LogDebug(ctx, "ReshapeMultiBuffer ", toPrint)
 	return mb2
 }
 

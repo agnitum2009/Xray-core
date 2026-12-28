@@ -2,6 +2,7 @@ package buf
 
 import (
 	"io"
+	"sync"
 
 	"github.com/xtls/xray-core/common/bytespool"
 	"github.com/xtls/xray-core/common/errors"
@@ -17,6 +18,8 @@ var ErrBufferFull = errors.New("buffer is full")
 
 var pool = bytespool.GetPool(Size)
 
+var bufferHeaderPool = &sync.Pool{New: func() any { return &Buffer{} }}
+
 // ownership represents the data owner of the buffer.
 type ownership uint8
 
@@ -24,6 +27,7 @@ const (
 	managed ownership = iota
 	unmanaged
 	bytespools
+	pooledHeader
 )
 
 // Buffer is a recyclable allocation of a byte array. Buffer.Release() recycles
@@ -35,6 +39,22 @@ type Buffer struct {
 	end       int32
 	ownership ownership
 	UDP       *net.Destination
+}
+
+func newPooledBuffer() *Buffer {
+	b := bufferHeaderPool.Get().(*Buffer)
+	p := pool.Get().([]byte)
+	if cap(p) >= Size {
+		p = p[:Size]
+	} else {
+		p = make([]byte, Size)
+	}
+	b.v = p
+	b.start = 0
+	b.end = 0
+	b.ownership = pooledHeader
+	b.UDP = nil
+	return b
 }
 
 // New creates a Buffer with 0 length and 8K capacity, managed.
@@ -107,18 +127,24 @@ func (b *Buffer) Release() {
 	}
 
 	p := b.v
+	own := b.ownership
 	b.v = nil
-	b.Clear()
+	b.start = 0
+	b.end = 0
+	b.UDP = nil
 
-	switch b.ownership {
-	case managed:
+	switch own {
+	case managed, pooledHeader:
 		if cap(p) == Size {
 			pool.Put(p)
 		}
 	case bytespools:
 		bytespool.Free(p)
 	}
-	b.UDP = nil
+	if own == pooledHeader {
+		// Last access to b: the header may be reused concurrently afterwards.
+		bufferHeaderPool.Put(b)
+	}
 }
 
 // Clear clears the content of the buffer, results an empty buffer with

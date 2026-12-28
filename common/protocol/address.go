@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"io"
 
 	"github.com/xtls/xray-core/common"
@@ -85,6 +86,20 @@ type portFirstAddressParser struct {
 }
 
 func (p portFirstAddressParser) ReadAddressPort(buffer *buf.Buffer, input io.Reader) (net.Address, net.Port, error) {
+	if ib, ok := input.(*buf.Buffer); ok {
+		beforePort := ib.Bytes()
+		port, err := readPortFromBuffer(ib)
+		if err != nil {
+			return nil, 0, err
+		}
+		prior := beforePort[:len(beforePort)-int(ib.Len())]
+		addr, err := p.ap.readAddressFromBuffer(ib, prior)
+		if err != nil {
+			return nil, 0, err
+		}
+		return addr, port, nil
+	}
+
 	if buffer == nil {
 		buffer = buf.New()
 		defer buffer.Release()
@@ -115,6 +130,18 @@ type portLastAddressParser struct {
 }
 
 func (p portLastAddressParser) ReadAddressPort(buffer *buf.Buffer, input io.Reader) (net.Address, net.Port, error) {
+	if ib, ok := input.(*buf.Buffer); ok {
+		addr, err := p.ap.readAddressFromBuffer(ib, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		port, err := readPortFromBuffer(ib)
+		if err != nil {
+			return nil, 0, err
+		}
+		return addr, port, nil
+	}
+
 	if buffer == nil {
 		buffer = buf.New()
 		defer buffer.Release()
@@ -141,6 +168,30 @@ func (p portLastAddressParser) WriteAddressPort(writer io.Writer, addr net.Addre
 	return writePort(writer, port)
 }
 
+func readAddressBytesFromBuffer(b *buf.Buffer, n int32) ([]byte, error) {
+	if b.Len() >= n {
+		v := b.Bytes()[:n]
+		b.Advance(n)
+		return v, nil
+	}
+	avail := b.Len()
+	if avail > 0 {
+		b.Advance(avail)
+	}
+	if avail == 0 {
+		return nil, io.EOF
+	}
+	return nil, io.ErrUnexpectedEOF
+}
+
+func readPortFromBuffer(b *buf.Buffer) (net.Port, error) {
+	v, err := readAddressBytesFromBuffer(b, 2)
+	if err != nil {
+		return 0, err
+	}
+	return net.PortFromBytes(v), nil
+}
+
 func readPort(b *buf.Buffer, reader io.Reader) (net.Port, error) {
 	if _, err := b.ReadFullFrom(reader, 2); err != nil {
 		return 0, err
@@ -149,6 +200,10 @@ func readPort(b *buf.Buffer, reader io.Reader) (net.Port, error) {
 }
 
 func writePort(writer io.Writer, port net.Port) error {
+	if w, ok := writer.(*buf.Buffer); ok && w.Available() >= 2 {
+		binary.BigEndian.PutUint16(w.Extend(2), port.Value())
+		return nil
+	}
 	return common.Error2(serial.WriteUint16(writer, port.Value()))
 }
 
@@ -169,6 +224,71 @@ type addressParser struct {
 	addrTypeMap [16]net.AddressFamily
 	addrByteMap [16]byte
 	typeParser  AddressTypeParser
+}
+
+func (p *addressParser) readAddressFromBuffer(b *buf.Buffer, prior []byte) (net.Address, error) {
+	head := b.Bytes()
+	entryLen := int(b.Len())
+	v, err := readAddressBytesFromBuffer(b, 1)
+	if err != nil {
+		return nil, err
+	}
+	addrType := v[0]
+	if p.typeParser != nil {
+		addrType = p.typeParser(addrType)
+	}
+	if addrType >= 16 {
+		return nil, errors.New("unknown address type: ", addrType)
+	}
+	addrFamily := p.addrTypeMap[addrType]
+	if addrFamily == net.AddressFamily(afInvalid) {
+		return nil, errors.New("unknown address type: ", addrType)
+	}
+
+	switch addrFamily {
+	case net.AddressFamilyIPv4:
+		v, err = readAddressBytesFromBuffer(b, 4)
+		if err != nil {
+			return nil, err
+		}
+		return net.IPAddress(v), nil
+	case net.AddressFamilyIPv6:
+		v, err = readAddressBytesFromBuffer(b, 16)
+		if err != nil {
+			return nil, err
+		}
+		return net.IPAddress(v), nil
+	case net.AddressFamilyDomain:
+		v, err = readAddressBytesFromBuffer(b, 1)
+		if err != nil {
+			return nil, err
+		}
+		domainLength := int32(v[0])
+		if domainLength == 0 {
+			// Baseline BytesFrom(-0) slices all bytes in its scratch buffer from 0,
+			// which ends with NUL and always fails isValidDomain.
+			pos := entryLen - int(b.Len())
+			domain := string(prior) + string(head[:pos])
+			return nil, errors.New("invalid domain name: ", domain)
+		}
+		v, err = readAddressBytesFromBuffer(b, domainLength)
+		if err != nil {
+			return nil, err
+		}
+		domain := string(v)
+		if maybeIPPrefix(domain[0]) {
+			addr := net.ParseAddress(domain)
+			if addr.Family().IsIP() {
+				return addr, nil
+			}
+		}
+		if !isValidDomain(domain) {
+			return nil, errors.New("invalid domain name: ", domain)
+		}
+		return net.DomainAddress(domain), nil
+	default:
+		panic("impossible case")
+	}
 }
 
 func (p *addressParser) readAddress(b *buf.Buffer, reader io.Reader) (net.Address, error) {
@@ -233,16 +353,28 @@ func (p *addressParser) writeAddress(writer io.Writer, address net.Address) erro
 
 	switch address.Family() {
 	case net.AddressFamilyIPv4, net.AddressFamilyIPv6:
+		ip := address.IP()
+		if w, ok := writer.(*buf.Buffer); ok && w.Available() >= int32(1+len(ip)) {
+			common.Must(w.WriteByte(tb))
+			w.Write(ip)
+			return nil
+		}
 		if _, err := writer.Write([]byte{tb}); err != nil {
 			return err
 		}
-		if _, err := writer.Write(address.IP()); err != nil {
+		if _, err := writer.Write(ip); err != nil {
 			return err
 		}
 	case net.AddressFamilyDomain:
 		domain := address.Domain()
 		if isDomainTooLong(domain) {
 			return errors.New("Super long domain is not supported: ", domain)
+		}
+		if w, ok := writer.(*buf.Buffer); ok && w.Available() >= int32(len(domain))+2 {
+			common.Must(w.WriteByte(tb))
+			common.Must(w.WriteByte(byte(len(domain))))
+			copy(w.Extend(int32(len(domain))), domain)
+			return nil
 		}
 
 		if _, err := writer.Write([]byte{tb, byte(len(domain))}); err != nil {

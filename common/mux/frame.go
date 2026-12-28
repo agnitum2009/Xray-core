@@ -112,7 +112,13 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 
 // Unmarshal reads FrameMetadata from the given reader.
 func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) error {
-	metaLen, err := serial.ReadUint16(reader)
+	var metaLen uint16
+	var err error
+	if br, ok := reader.(*buf.BufferedReader); ok {
+		metaLen, err = br.ReadUint16()
+	} else {
+		metaLen, err = serial.ReadUint16(reader)
+	}
 	if err != nil {
 		return err
 	}
@@ -120,13 +126,13 @@ func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) err
 		return errors.New("invalid metalen ", metaLen).AtError()
 	}
 
-	b := buf.New()
+	b := buf.StackNew()
 	defer b.Release()
 
 	if _, err := b.ReadFullFrom(reader, int32(metaLen)); err != nil {
 		return err
 	}
-	return f.UnmarshalFromBuffer(b, readSourceAndLocal)
+	return f.UnmarshalFromBuffer(&b, readSourceAndLocal)
 }
 
 // UnmarshalFromBuffer reads a FrameMetadata from the given buffer.
