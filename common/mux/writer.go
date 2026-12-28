@@ -70,147 +70,62 @@ func (w *Writer) writeMetaOnly() error {
 	return w.writer.WriteMultiBuffer(buf.MultiBuffer{b})
 }
 
+func writeMetaWithFrame(writer buf.Writer, meta FrameMetadata, data buf.MultiBuffer) error {
+	frame := buf.New()
+	if len(data) == 1 {
+		frame.UDP = data[0].UDP
+	}
+	if err := meta.WriteTo(frame); err != nil {
+		frame.Release()
+		return err
+	}
+	binary.BigEndian.PutUint16(frame.Extend(2), uint16(data.Len()))
+
+	// chunk is exclusively owned by this call: SplitSize returns an independently
+	// allocated slice, and the packet path constructs a new one-element slice.
+	// Thus spare capacity can be used without changing mb or another call's data.
+	if cap(data) > len(data) {
+		out := data[:len(data)+1]
+		copy(out[1:], data[:len(data)])
+		out[0] = frame
+		return writer.WriteMultiBuffer(out)
+	}
+	out := make(buf.MultiBuffer, len(data)+1)
+	out[0] = frame
+	copy(out[1:], data)
+	return writer.WriteMultiBuffer(out)
+}
+
+func (w *Writer) writeData(mb buf.MultiBuffer) error {
+	meta := w.getNextFrameMeta()
+	meta.Option.Set(OptionData)
+
+	return writeMetaWithFrame(w.writer, meta, mb)
+}
+
 // WriteMultiBuffer implements buf.Writer.
 func (w *Writer) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	out := make(buf.MultiBuffer, 0, 16)
-	var outLen int32
-	flushOut := func() error {
-		if len(out) == 0 {
-			return nil
-		}
-		batch := out
-		out = make(buf.MultiBuffer, 0, 16)
-		outLen = 0
-		if err := w.writer.WriteMultiBuffer(batch); err != nil {
-			for j := 0; j < len(mb); j++ {
-				if mb[j] != nil {
-					mb[j].Release()
-					mb[j] = nil
-				}
-			}
-			return err
-		}
-		return nil
-	}
+	defer buf.ReleaseMulti(mb)
 
 	if mb.IsEmpty() {
-		buf.ReleaseMulti(mb)
 		return w.writeMetaOnly()
 	}
 
-	if w.transferType == protocol.TransferTypeStream {
-		var cur *buf.Buffer
-		var lenBytes []byte
-		var curPayload int32
-		closeFrame := func() {
-			if cur != nil {
-				binary.BigEndian.PutUint16(lenBytes, uint16(curPayload))
-				out = append(out, cur)
-				outLen += int32(cur.Len())
-				cur = nil
-				curPayload = 0
-			}
+	for !mb.IsEmpty() {
+		var chunk buf.MultiBuffer
+		if w.transferType == protocol.TransferTypeStream {
+			mb, chunk = buf.SplitSize(mb, 8*1024)
+		} else {
+			mb2, b := buf.SplitFirst(mb)
+			mb = mb2
+			chunk = buf.MultiBuffer{b}
 		}
-		for i := 0; i < len(mb); i++ {
-			b := mb[i]
-			if b == nil {
-				continue
-			}
-			// Pack full frames across source buffers, never mixing distinct b.UDP values.
-			for !b.IsEmpty() {
-				if cur != nil && cur.UDP != b.UDP {
-					closeFrame()
-				}
-				if cur == nil {
-					meta := w.getNextFrameMeta()
-					meta.Option.Set(OptionData)
-					cur = buf.New()
-					cur.UDP = b.UDP
-					if err := meta.WriteTo(cur); err != nil {
-						cur.Release()
-						cur = nil
-						for j := i; j < len(mb); j++ {
-							if mb[j] != nil {
-								mb[j].Release()
-								mb[j] = nil
-							}
-						}
-						buf.ReleaseMulti(out)
-						return err
-					}
-					lenBytes = cur.Extend(2)
-				}
-				room := int(buf.Size - cur.Len())
-				n := int(b.Len())
-				if n > room {
-					n = room
-				}
-				_, _ = cur.Write(b.BytesTo(int32(n)))
-				b.Advance(int32(n))
-				curPayload += int32(n)
-				if cur.Len() == buf.Size {
-					closeFrame()
-					if outLen >= 60*1024 {
-						if err := flushOut(); err != nil {
-							return err
-						}
-					}
-				}
-			}
-			b.Release()
-			mb[i] = nil
-		}
-		closeFrame()
-		return flushOut()
-	}
-
-	for i := 0; i < len(mb); i++ {
-		b := mb[i]
-		if b == nil {
-			continue
-		}
-		meta := w.getNextFrameMeta()
-		meta.Option.Set(OptionData)
-		frame := buf.New()
-		frame.UDP = b.UDP
-		if err := meta.WriteTo(frame); err != nil {
-			frame.Release()
-			b.Release()
-			mb[i] = nil
-			for j := i + 1; j < len(mb); j++ {
-				if mb[j] != nil {
-					mb[j].Release()
-					mb[j] = nil
-				}
-			}
-			buf.ReleaseMulti(out)
+		if err := w.writeData(chunk); err != nil {
 			return err
 		}
-
-		lenBytes := frame.Extend(2)
-		dataLen := int(b.Len())
-		binary.BigEndian.PutUint16(lenBytes, uint16(dataLen))
-
-		if int32(dataLen) <= int32(buf.Size-frame.Len()) {
-			_, _ = frame.Write(b.Bytes())
-			b.Release()
-			mb[i] = nil
-			out = append(out, frame)
-		} else {
-			out = append(out, frame)
-			out = append(out, b)
-			mb[i] = nil
-		}
-
-		outLen += int32(frame.Len())
-		if outLen >= 60*1024 {
-			if err := flushOut(); err != nil {
-				return err
-			}
-		}
 	}
 
-	return flushOut()
+	return nil
 }
 
 // Close implements common.Closable.

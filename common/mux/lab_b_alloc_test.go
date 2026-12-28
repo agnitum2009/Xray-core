@@ -178,7 +178,7 @@ func TestLabBMuxLargeStreamAndSpareCapacity(t *testing.T) {
 	spare := make(buf.MultiBuffer, 1, 2)
 	spare[0] = buf.New()
 	spare[0].Write([]byte{4, 3, 2, 1})
-	if err := w.WriteMultiBuffer(spare); err != nil {
+	if err := w.writeData(spare); err != nil {
 		t.Fatal(err)
 	}
 	if out.data.Len() == 0 {
