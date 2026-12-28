@@ -27,8 +27,8 @@ func (s *allocStrategy) Adjust(n uint32) {
 		s.current = n
 	}
 
-	if s.current > 8 {
-		s.current = 8
+	if s.current > 16 {
+		s.current = 16
 	}
 
 	if s.current == 0 {
@@ -45,8 +45,11 @@ func (s *allocStrategy) Alloc() []*Buffer {
 }
 
 type multiReader interface {
+	// Init prepares the buffers to be used by the next Read.
 	Init([]*Buffer)
-	Read(fd uintptr) int32
+	// Read returns (-1, nil) when no data is temporarily available, leaving
+	// readiness waiting to rawConn.Read. Any other error is returned to the caller.
+	Read(fd uintptr) (int32, error)
 	Clear()
 }
 
@@ -77,17 +80,16 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 
 	r.mr.Init(bs)
 	var nBytes int32
+	var readErr error
 	err := r.rawConn.Read(func(fd uintptr) bool {
-		n := r.mr.Read(fd)
-		if n < 0 {
-			return false
-		}
-
-		nBytes = n
-		return true
+		nBytes, readErr = r.mr.Read(fd)
+		return nBytes >= 0 || readErr != nil
 	})
 	r.mr.Clear()
 
+	if err == nil {
+		err = readErr
+	}
 	if err != nil {
 		ReleaseMulti(MultiBuffer(bs))
 		return nil, err
@@ -99,10 +101,7 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 	}
 
 	nBuf := 0
-	for nBuf < len(bs) {
-		if nBytes <= 0 {
-			break
-		}
+	for nBytes > 0 {
 		end := nBytes
 		if end > Size {
 			end = Size
@@ -125,10 +124,13 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
 	if r.alloc.Current() == 1 {
 		b, err := ReadBuffer(r.Reader)
+		if b == nil {
+			return nil, err
+		}
 		if b.IsFull() {
 			r.alloc.Adjust(1)
 		}
-		if r.counter != nil && b != nil {
+		if r.counter != nil {
 			r.counter.Add(int64(b.Len()))
 		}
 		return MultiBuffer{b}, err

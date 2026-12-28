@@ -3,7 +3,12 @@
 
 package buf
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
 
 type unixReader struct {
 	iovs [][]byte
@@ -20,12 +25,20 @@ func (r *unixReader) Init(bs []*Buffer) {
 	r.iovs = iovs
 }
 
-func (r *unixReader) Read(fd uintptr) int32 {
-	n, e := unix.Readv(int(fd), r.iovs)
-	if e != nil {
-		return -1
+func (r *unixReader) Read(fd uintptr) (int32, error) {
+	for {
+		n, err := unix.Readv(int(fd), r.iovs)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+				return -1, nil
+			}
+			return 0, os.NewSyscallError("readv", err)
+		}
+		return int32(n), nil
 	}
-	return int32(n)
 }
 
 func (r *unixReader) Clear() {

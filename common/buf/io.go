@@ -123,18 +123,20 @@ func NewReader(reader io.Reader) Reader {
 
 	_, isFile := reader.(*os.File)
 	if !isFile && useReadV() {
-		if sc, ok := reader.(syscall.Conn); ok {
+		iConn := reader
+		if statConn, ok := reader.(*stat.CounterConnection); ok {
+			iConn = statConn.Connection
+		}
+		if sc, ok := iConn.(syscall.Conn); ok {
 			rawConn, err := sc.SyscallConn()
 			if err != nil {
 				errors.LogInfoInner(context.Background(), err, "failed to get sysconn")
 			} else {
 				var counter stats.Counter
-
 				if statConn, ok := reader.(*stat.CounterConnection); ok {
-					reader = statConn.Connection
 					counter = statConn.ReadCounter
 				}
-				return NewReadVReader(reader, rawConn, counter)
+				return NewReadVReader(iConn, rawConn, counter)
 			}
 		}
 	}
