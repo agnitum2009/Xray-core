@@ -282,3 +282,85 @@ var (
 	// DiscardBytes is an io.Writer that swallows all contents written in.
 	DiscardBytes io.Writer = noOpWriter(0)
 )
+
+type streamJoinWriter struct {
+	writer Writer
+	join   int32
+}
+
+func NewStreamWriter(writer Writer, join int32) Writer {
+	if writer == nil {
+		return nil
+	}
+	if join <= 0 {
+		join = 16384
+	}
+	if join < 1024 {
+		join = 1024
+	} else if join > 65536 {
+		join = 65536
+	}
+	return &streamJoinWriter{writer: writer, join: join}
+}
+
+func (w *streamJoinWriter) WriteMultiBuffer(mb MultiBuffer) error {
+	if mb.IsEmpty() {
+		return nil
+	}
+	if len(mb) == 1 && mb[0] != nil {
+		return w.writer.WriteMultiBuffer(mb)
+	}
+
+	cur := NewWithSize(w.join)
+	for i, b := range mb {
+		if b == nil {
+			mb[i] = nil
+			continue
+		}
+		for !b.IsEmpty() {
+			if cur == nil {
+				cur = NewWithSize(w.join)
+			}
+			// NewWithSize capacity is a pool size-class, not exactly w.join; enforce join explicitly.
+			room := int(w.join - cur.Len())
+			n := int(b.Len())
+			if n > room {
+				n = room
+			}
+			_, _ = cur.Write(b.BytesTo(int32(n)))
+			b.Advance(int32(n))
+
+			if cur.Len() >= w.join {
+				err := w.writer.WriteMultiBuffer(MultiBuffer{cur})
+				cur = nil
+				if err != nil {
+					for j := i; j < len(mb); j++ {
+						if mb[j] != nil {
+							mb[j].Release()
+							mb[j] = nil
+						}
+					}
+					return err
+				}
+			}
+		}
+		b.Release()
+		mb[i] = nil
+	}
+
+	if cur != nil {
+		if !cur.IsEmpty() {
+			return w.writer.WriteMultiBuffer(MultiBuffer{cur})
+		}
+		cur.Release()
+	}
+	return nil
+}
+
+func (w *streamJoinWriter) Close() error {
+	return common.Close(w.writer)
+}
+
+func (w *streamJoinWriter) Interrupt() {
+	common.Interrupt(w.writer)
+}

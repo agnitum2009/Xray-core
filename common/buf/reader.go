@@ -181,7 +181,12 @@ type SingleReader struct {
 
 // ReadMultiBuffer implements Reader.
 func (r *SingleReader) ReadMultiBuffer() (MultiBuffer, error) {
-	b, err := ReadBuffer(r.Reader)
+	b := NewWithSize(32768)
+	n, err := b.ReadFrom(r.Reader)
+	if n == 0 {
+		b.Release()
+		return MultiBuffer{nil}, err
+	}
 	return MultiBuffer{b}, err
 }
 

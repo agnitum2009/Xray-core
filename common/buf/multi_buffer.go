@@ -218,18 +218,30 @@ func SplitMulti(mb MultiBuffer, i int) (MultiBuffer, MultiBuffer) {
 
 // WriteMultiBuffer writes all buffers from the MultiBuffer to the Writer one by one, and return error if any, with leftover MultiBuffer.
 func WriteMultiBuffer(writer io.Writer, mb MultiBuffer) (MultiBuffer, error) {
-	for {
-		mb2, b := SplitFirst(mb)
-		mb = mb2
+	for len(mb) > 0 {
+		b := mb[0]
+		mb[0] = nil
+		mb = mb[1:]
 		if b == nil {
-			break
+			continue
 		}
 
-		_, err := writer.Write(b.Bytes())
-		b.Release()
-		if err != nil {
-			return mb, err
+		p := b.Bytes()
+		for len(p) > 0 {
+			n, err := writer.Write(p)
+			if n > 0 {
+				p = p[n:]
+			}
+			if err != nil {
+				b.Release()
+				return mb, err
+			}
+			if n == 0 {
+				b.Release()
+				return mb, io.ErrShortWrite
+			}
 		}
+		b.Release()
 	}
 
 	return nil, nil

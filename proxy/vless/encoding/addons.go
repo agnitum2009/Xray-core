@@ -70,6 +70,9 @@ func EncodeBodyAddons(writer buf.Writer, request *protocol.RequestHeader, reques
 	if requestAddons.Flow == vless.XRV {
 		return proxy.NewVisionWriter(writer, state, isUplink, context, conn, ob, request.User.Account.(*vless.MemoryAccount).Testseed)
 	}
+	if request.Command == protocol.RequestCommandTCP {
+		return buf.NewStreamWriter(writer, 16*1024)
+	}
 	return writer
 }
 
