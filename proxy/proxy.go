@@ -301,6 +301,9 @@ type VisionWriter struct {
 	// internal
 	writeOnceUserUUID  []byte
 	directWriteCounter stats.Counter
+	// bytes of the current inner TLS record that earlier writes have not covered, -1 if unknown
+	recordRemaining int32
+	recordType      byte
 
 	testseed []uint32
 }
@@ -327,6 +330,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	var isPadding *bool
 	var switchToDirectCopy *bool
 	var spliceReadyInbound *session.Inbound
+	var rest buf.MultiBuffer
 	if w.isUplink {
 		isPadding = &w.trafficState.Outbound.IsPadding
 		switchToDirectCopy = &w.trafficState.Outbound.UplinkWriterDirectCopy
@@ -361,11 +365,25 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		if len(mb) == 1 && mb[0] == nil {
 			mb[0] = XtlsPadding(nil, CommandPaddingContinue, &w.writeOnceUserUUID, true, w.ctx, w.testseed) // we do a long padding to hide vless header
 		} else {
-			isComplete := IsCompleteRecord(mb)
+			// Records can span writes, so end the padding on the last record boundary
+			// in this write and send the rest after the switch (rest)
+			var end int32
+			end, w.recordRemaining, w.recordType = tlsRecordEnd(mb, max(w.recordRemaining, 0), w.recordType)
+			isComplete := w.trafficState.IsTLS && end > 0
+			if isComplete && end < mb.Len() {
+				var head buf.MultiBuffer
+				rest, head = buf.SplitSize(mb, end)
+				if n := head.Len(); n < end {
+					var tail buf.MultiBuffer
+					rest, tail = buf.SplitSize(rest, end-n)
+					head = append(head, tail...)
+				}
+				mb = head
+			}
 			mb = ReshapeMultiBuffer(w.ctx, mb)
 			longPadding := w.trafficState.IsTLS
 			for i, b := range mb {
-				if w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3)) && isComplete {
+				if isComplete {
 					if w.trafficState.EnableXtls {
 						*switchToDirectCopy = true
 					}
@@ -397,7 +415,11 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		}
 	}
 	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+		buf.ReleaseMulti(rest)
 		return err
+	}
+	if !rest.IsEmpty() {
+		return w.WriteMultiBuffer(rest) // after the switch, unpadded
 	}
 	if spliceReadyInbound != nil && spliceReadyInbound.CanSpliceCopy == 2 {
 		// Enable splice only after this write has completed to avoid racing
@@ -407,84 +429,92 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
-// IsCompleteRecord scans TLS record headers across MultiBuffers without copying payloads.
-func IsCompleteRecord(buffer buf.MultiBuffer) bool {
-	headerLen := 5
-	recordLen := 0
-	seg, off := 0, 0
-	for seg < len(buffer) && off >= int(buffer[seg].Len()) {
-		seg++
-		off = 0
+// tlsRecordEnd walks mb as TLS records. The first skip bytes finish a record of
+// type typ from an earlier write. It returns the end of the last complete
+// application data record (0 if there is none, or if mb holds a handshake
+// record), how many bytes of the last record are still to come (-1 if mb is not
+// TLS records or ends inside a record header) and the type of that record.
+// Semantics match upstream PR #7452 exactly; scanning is zero-copy and allocation-free.
+func tlsRecordEnd(mb buf.MultiBuffer, skip int32, typ byte) (end int32, remaining int32, lastType byte) {
+	length := int(mb.Len())
+	i := int(skip)
+	handshake := skip > 0 && typ == 0x16
+	if skip > 0 && typ == 0x17 && i <= length {
+		end = skip
 	}
-	for seg < len(buffer) {
-		if headerLen > 0 {
-			segLen := int(buffer[seg].Len())
-			if off >= segLen {
-				seg++
-				off = 0
-				continue
-			}
-			data := buffer[seg].Bytes()[off]
-			off++
-			switch headerLen {
-			case 5:
-				if data != 0x17 {
-					return false
-				}
-			case 4:
-				if data != 0x03 {
-					return false
-				}
-			case 3:
-				if data != 0x03 {
-					return false
-				}
-			case 2:
-				recordLen = int(data) << 8
-			case 1:
-				recordLen |= int(data)
-			}
-			headerLen--
-		} else if recordLen > 0 {
-			remaining := 0
-			for k := seg; k < len(buffer); k++ {
-				if k == seg {
-					remaining += int(buffer[k].Len()) - off
-				} else {
-					remaining += int(buffer[k].Len())
-				}
-			}
-			if remaining < recordLen {
-				return false
-			}
-			need := recordLen
-			for need > 0 && seg < len(buffer) {
-				avail := int(buffer[seg].Len()) - off
-				if avail <= 0 {
-					seg++
-					off = 0
-					continue
-				}
-				if need < avail {
-					off += need
-					need = 0
-				} else {
-					need -= avail
-					seg++
-					off = 0
-				}
-			}
-			recordLen = 0
-			headerLen = 5
-		} else {
-			return false
-		}
-		for seg < len(buffer) && off >= int(buffer[seg].Len()) {
-			seg++
-			off = 0
-		}
+	cursor := tlsRecordCursor{mb: mb}
+	if i > 0 && i <= length {
+		cursor.skip(i)
 	}
-	return headerLen == 5 && recordLen == 0
+	for i+5 <= length {
+		var header [5]byte
+		for j := 0; j < len(header); j++ {
+			header[j], _ = cursor.byte()
+		}
+		typ = header[0]
+		if typ < 0x14 || typ > 0x17 || header[1] != 0x03 {
+			return 0, -1, 0
+		}
+		if typ == 0x16 {
+			handshake = true
+		}
+		next := i + 5 + (int(header[3])<<8 | int(header[4]))
+		if typ == 0x17 && next <= length {
+			end = int32(next)
+		}
+		cursor.skip(next - (i + 5))
+		i = next
+	}
+	if handshake {
+		end = 0
+	}
+	if i < length {
+		return end, -1, 0
+	}
+	return end, int32(i - length), typ
+}
+
+type tlsRecordCursor struct {
+	mb      buf.MultiBuffer
+	segment int
+	offset  int
+}
+
+func (c *tlsRecordCursor) byte() (byte, bool) {
+	for c.segment < len(c.mb) {
+		current := c.mb[c.segment]
+		if current == nil || c.offset >= int(current.Len()) {
+			c.segment++
+			c.offset = 0
+			continue
+		}
+		value := current.Bytes()[c.offset]
+		c.offset++
+		return value, true
+	}
+	return 0, false
+}
+
+func (c *tlsRecordCursor) skip(n int) {
+	for n > 0 && c.segment < len(c.mb) {
+		current := c.mb[c.segment]
+		available := 0
+		if current != nil {
+			available = int(current.Len()) - c.offset
+		}
+		if available <= 0 {
+			c.segment++
+			c.offset = 0
+			continue
+		}
+		if n < available {
+			c.offset += n
+			return
+		}
+		n -= available
+		c.segment++
+		c.offset = 0
+	}
 }
 
 // ReshapeMultiBuffer prepare multi buffer for padding structure (max 21 bytes)

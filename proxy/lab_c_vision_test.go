@@ -26,54 +26,6 @@ func (r *labCRand) intn(n int) int {
 	return int(r.next() % uint64(n))
 }
 
-func labCRefIsCompleteRecord(buffer buf.MultiBuffer) bool {
-	b := make([]byte, buffer.Len())
-	if buffer.Copy(b) != int(buffer.Len()) {
-		panic("impossible bytes allocation")
-	}
-	var headerLen int = 5
-	var recordLen int
-	totalLen := len(b)
-	i := 0
-	for i < totalLen {
-		if headerLen > 0 {
-			data := b[i]
-			i++
-			switch headerLen {
-			case 5:
-				if data != 0x17 {
-					return false
-				}
-			case 4:
-				if data != 0x03 {
-					return false
-				}
-			case 3:
-				if data != 0x03 {
-					return false
-				}
-			case 2:
-				recordLen = int(data) << 8
-			case 1:
-				recordLen = recordLen | int(data)
-			}
-			headerLen--
-		} else if recordLen > 0 {
-			remaining := totalLen - i
-			if remaining < recordLen {
-				return false
-			} else {
-				i += recordLen
-				recordLen = 0
-				headerLen = 5
-			}
-		} else {
-			return false
-		}
-	}
-	return headerLen == 5 && recordLen == 0
-}
-
 func labCRefReshapeIndex(data []byte) int {
 	index := bytes.LastIndex(data, []byte{0x17, 0x03, 0x03})
 	if index < 21 || index > buf.Size-21 {
@@ -166,67 +118,6 @@ func labCGenStream(r *labCRand) []byte {
 		}
 	}
 	return out
-}
-
-func TestLabCIsCompleteRecordDifferential(t *testing.T) {
-	r := &labCRand{s: 0x9e3779b97f4a7c15}
-	for i := 0; i < 20000; i++ {
-		stream := labCGenStream(r)
-		mb := labCMakeMulti(stream, r)
-		if got, want := IsCompleteRecord(mb), labCRefIsCompleteRecord(mb); got != want {
-			t.Fatalf("sample %d mismatch: got %v want %v len=%d", i, got, want, len(stream))
-		}
-		labCRelease(mb)
-	}
-
-	// Exhaustive byte cuts of complete multi-record streams and recordLen==0 cases.
-	cases := [][]byte{
-		{0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5, 0x17, 0x03, 0x03, 0x00, 0x02, 9, 8},
-		{0x17, 0x03, 0x03, 0, 0},
-		{0x17, 0x03, 0x03, 0, 0, 0x17},
-	}
-	for ci, base := range cases {
-		for cut := 0; cut <= len(base); cut++ {
-			// Split every prefix at every possible interior split point.
-			for split := 0; split <= cut; split++ {
-				b1, b2 := buf.New(), buf.New()
-				b1.Write(base[:split])
-				b2.Write(base[split:cut])
-				mb := buf.MultiBuffer{b1, b2}
-				if IsCompleteRecord(mb) != labCRefIsCompleteRecord(mb) {
-					t.Fatalf("case %d cut %d split %d mismatch", ci, cut, split)
-				}
-				labCRelease(mb)
-			}
-		}
-	}
-	{
-		mb := make(buf.MultiBuffer, 0, len(cases[0]))
-		for _, c := range cases[0] {
-			b := buf.New()
-			b.Write([]byte{c})
-			mb = append(mb, b)
-		}
-		if IsCompleteRecord(mb) != labCRefIsCompleteRecord(mb) {
-			t.Fatal("byte-fragmented mismatch")
-		}
-		labCRelease(mb)
-	}
-}
-
-func TestLabCIsCompleteRecordZeroAlloc(t *testing.T) {
-	stream := []byte{0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4, 0x17, 0x03}
-	b := buf.New()
-	b.Write(stream)
-	mb := buf.MultiBuffer{b}
-	defer labCRelease(mb)
-	check := func() {
-		_ = IsCompleteRecord(mb)
-	}
-	check()
-	if allocs := testing.AllocsPerRun(200, check); allocs != 0 {
-		t.Fatalf("IsCompleteRecord allocated %v per run, want 0", allocs)
-	}
 }
 
 func TestLabCReshapeMultiBufferDifferential(t *testing.T) {
