@@ -282,7 +282,20 @@ func newSpeedLimitReader(ctx context.Context, reader buf.Reader, email, directio
 }
 
 func (r *speedLimitReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	mb, err := r.reader.ReadMultiBuffer()
+	return r.applyLimit(r.reader.ReadMultiBuffer())
+}
+
+// ReadMultiBufferTimeout satisfies buf.TimeoutReader so callers such as the
+// sniffing cachedReader can type-assert wrapped readers safely without panicking.
+// Timeout semantics and background read caching stay owned by the inner reader.
+func (r *speedLimitReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
+	if tr, ok := r.reader.(buf.TimeoutReader); ok {
+		return r.applyLimit(tr.ReadMultiBufferTimeout(timeout))
+	}
+	return r.ReadMultiBuffer()
+}
+
+func (r *speedLimitReader) applyLimit(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
 	if err != nil || mb.IsEmpty() {
 		return mb, err
 	}
